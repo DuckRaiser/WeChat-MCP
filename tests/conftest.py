@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import os
+from pathlib import Path
 import shutil
 import tempfile
 
@@ -20,9 +21,133 @@ import mcp.client.stdio as _mcp_stdio
 if "WECHAT_MCP_LOG_DIR" not in _mcp_stdio.DEFAULT_INHERITED_ENV_VARS:
     _mcp_stdio.DEFAULT_INHERITED_ENV_VARS.append("WECHAT_MCP_LOG_DIR")
 
+from types import SimpleNamespace
 from PIL import Image, ImageDraw
+import pytest
+import subprocess
 
 from wechat_mcp.wechat_vision import Rect, WindowSnapshot
+
+_REAL_WECHAT_CONTAINER = os.path.realpath(
+    os.path.expanduser("~/Library/Containers/com.tencent.xinWeChat")
+)
+_BLOCKED_GUI_COMMANDS = frozenset({"screencapture", "osascript", "open"})
+
+
+def _blocked_gui_call(name: str):
+    def _raiser(*_args, **_kwargs):
+        raise RuntimeError(
+            f"BLOCKED BY OFFLINE TEST GUARD: real macOS/WeChat call {name!r} "
+            "is forbidden during pytest."
+        )
+
+    return _raiser
+
+
+@pytest.fixture(autouse=True)
+def _block_real_wechat_gui_and_container(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Isolate pytest from real macOS WeChat GUI APIs, screen capture binaries,
+    and the real user's WeChat container directory.
+    Mutating/capturing calls raise immediately; passive OS window/app queries
+    return empty offline stubs so unmocked fallbacks never probe real WeChat.
+    Individual tests that explicitly monkeypatch these symbols override this guard
+    for the duration of that test.
+    """
+    import AppKit
+    import Quartz
+
+    import wechat_mcp.wechat_accessibility as wx_ax
+    import wechat_mcp.wechat_input as wx_in
+    import wechat_mcp.wechat_vision as wx_vis
+
+    strict_p0_test = Path(str(request.path)).name.startswith("test_p0_")
+    if strict_p0_test:
+        guard_cgevent_post = _blocked_gui_call("CGEventPost")
+    else:
+        # Neutralize unmocked upstream post_scroll HID calls without emitting OS events.
+        def guard_cgevent_post(*_args, **_kwargs):
+            return None
+
+    monkeypatch.setattr(Quartz, "CGWindowListCopyWindowInfo", lambda *_a, **_kw: [])
+    monkeypatch.setattr(Quartz, "CGWindowListCreateImage", _blocked_gui_call("Quartz.CGWindowListCreateImage"))
+    monkeypatch.setattr(Quartz, "CGSessionCopyCurrentDictionary", lambda: {})
+    monkeypatch.setattr(Quartz, "CGEventPost", guard_cgevent_post)
+    monkeypatch.setattr(Quartz, "CGEventPostToPid", _blocked_gui_call("Quartz.CGEventPostToPid"))
+    monkeypatch.setattr(wx_ax, "CGEventPost", guard_cgevent_post)
+    monkeypatch.setattr(wx_ax, "_ORIG_CGEVENT_POST", guard_cgevent_post)
+    monkeypatch.setattr(wx_in, "_post_slps_focus", _blocked_gui_call("wechat_input._post_slps_focus"))
+    monkeypatch.setattr(wx_vis, "ensure_screen_recording_permission", lambda: None)
+
+    class _OfflineAppKitProxy:
+        """Proxy exposing pure Cocoa data types while isolating workspace/app queries."""
+
+        NSWorkspace = SimpleNamespace(
+            sharedWorkspace=lambda: SimpleNamespace(
+                frontmostApplication=lambda: None,
+                runningApplications=lambda: [],
+                openApplicationAtURL_configuration_completionHandler_=_blocked_gui_call(
+                    "NSWorkspace.openApplication"
+                ),
+                launchApplication_=_blocked_gui_call("NSWorkspace.launchApplication"),
+            )
+        )
+        NSRunningApplication = SimpleNamespace(
+            runningApplicationsWithBundleIdentifier_=lambda _bid: [],
+            runningApplicationWithProcessIdentifier_=lambda _pid: None,
+        )
+
+        def __getattr__(self, attr: str):
+            return getattr(AppKit, attr)
+
+    offline_appkit = _OfflineAppKitProxy()
+    monkeypatch.setattr(wx_ax, "AppKit", offline_appkit)
+    monkeypatch.setattr(wx_in, "AppKit", offline_appkit)
+
+    orig_subprocess_run = subprocess.run
+
+    def _guarded_subprocess_run(cmd, *args, **kwargs):
+        exe = ""
+        if isinstance(cmd, (list, tuple)) and cmd:
+            exe = os.path.basename(str(cmd[0]))
+        elif isinstance(cmd, str) and cmd.strip():
+            exe = os.path.basename(cmd.strip().split()[0])
+        if exe in _BLOCKED_GUI_COMMANDS:
+            raise RuntimeError(
+                f"BLOCKED BY OFFLINE TEST GUARD: subprocess command {cmd!r} is forbidden during pytest."
+            )
+        return orig_subprocess_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _guarded_subprocess_run)
+
+    orig_scandir = os.scandir
+    orig_listdir = os.listdir
+
+    def _check_not_real_wechat_container(path: object) -> None:
+        if path is None:
+            return
+        try:
+            real = os.path.realpath(os.fspath(path))
+        except (TypeError, ValueError):
+            return
+        if real == _REAL_WECHAT_CONTAINER or real.startswith(_REAL_WECHAT_CONTAINER + os.sep):
+            raise RuntimeError(
+                f"BLOCKED BY OFFLINE TEST GUARD: accessing real WeChat container {real!r} is forbidden."
+            )
+
+    def _guarded_scandir(path="."):
+        _check_not_real_wechat_container(path)
+        return orig_scandir(path)
+
+    def _guarded_listdir(path="."):
+        _check_not_real_wechat_container(path)
+        return orig_listdir(path)
+
+    monkeypatch.setattr(os, "scandir", _guarded_scandir)
+    monkeypatch.setattr(os, "listdir", _guarded_listdir)
 
 
 def make_snapshot(

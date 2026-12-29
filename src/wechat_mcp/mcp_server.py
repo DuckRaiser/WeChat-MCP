@@ -52,6 +52,11 @@ from .moments_workflow import (
     read_moments_workflow,
 )
 from .operation_monitor import check_cancelled, report_progress
+from .p0_guard.cli import (
+    add_p0_cli_arguments,
+    configure_mcp_server_from_args,
+    maybe_run_p0_cli_command,
+)
 from .publish_moment_utils import publish_moment as _publish_moment
 from .read_chat_link_utils import (
     ChatLinkError,
@@ -2094,8 +2099,12 @@ def main() -> None:
         default=8000,
         help="Bind port for streamable-http and sse transports (default: 8000)",
     )
+    add_p0_cli_arguments(parser)
 
     args = parser.parse_args()
+    if maybe_run_p0_cli_command(args):
+        return
+    configure_mcp_server_from_args(mcp, args)
 
     if args.mcp_debug:
         logging.getLogger().setLevel(logging.DEBUG)

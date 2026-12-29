@@ -1,6 +1,6 @@
 """
 [INPUT]: 依赖 allowlist.py、attachments.py、cli.py、config.py、cursor_store.py、pinned_radar.py、red_dot_detector.py、server_guard.py、title_cache.py
-[OUTPUT]: 导出 p0_guard 子包的对外公共符号（配置、名单策略、MCP 物理只读挂载、红点巡检雷达、游标存储、标题缓存与三层附件直取）
+[OUTPUT]: 导出 p0_guard 子包的对外公共符号（配置、名单策略、MCP 物理只读挂载、两阶段巡检雷达、游标存储、标题缓存与三层附件直取）
 [POS]: wechat_mcp.p0_guard 独立外挂子包的唯一公开聚合出口
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
@@ -18,6 +18,7 @@ from .allowlist import (
 from .attachments import (
     AttachmentClue,
     AttachmentRetriever,
+    SharedCooldownTracker,
     extract_attachment_clues,
     find_local_attachments,
     parse_size_to_bytes,
@@ -26,10 +27,12 @@ from .cli import (
     add_p0_cli_arguments,
     config_from_cli_args,
     configure_mcp_server_from_args,
+    configure_mcp_server_from_env,
     maybe_run_p0_cli_command,
 )
 from .config import (
     P0GuardConfig,
+    ReadOnlyProfile,
     build_p0_config,
     load_allowlist_file,
     parse_bool_flag,
@@ -38,12 +41,16 @@ from .config import (
 from .cursor_store import (
     CursorDiffResult,
     MessageCursorStore,
+    OverlapStatus,
+    StagedCursorUpdate,
     compute_message_base_hash,
 )
 from .pinned_radar import (
-    OpenedChatSnapshot,
+    FrameErrorKind,
+    MessagePageSnapshot,
     PinnedWhitelistRadar,
     ProductionWeChatRadarAdapter,
+    SelectedChatHeader,
     SidebarFrame,
     SidebarRowObservation,
     SidebarSweepAdapter,
@@ -56,15 +63,21 @@ from .red_dot_detector import (
     is_wechat_red_rgb,
 )
 from .server_guard import (
+    COMPAT_READ_ONLY_EXTRA_TOOLS,
     PER_CHAT_GUARDED_PARAMS,
     READ_ONLY_TOOL_ALLOWLIST,
+    STRICT_READ_ONLY_BASE_TOOLS,
     apply_p0_guard,
+    effective_readonly_tools,
     reset_p0_guard,
 )
 from .title_cache import (
+    CorruptStateError,
     TitleMappingCache,
     TitleMappingEntry,
     atomic_write_json,
+    file_lock,
+    quarantine_corrupt_file,
 )
 
 __all__ = [
@@ -72,12 +85,16 @@ __all__ = [
     "AttachmentClue",
     "AttachmentRetriever",
     "BoxRect",
+    "COMPAT_READ_ONLY_EXTRA_TOOLS",
     "ChatAllowlist",
     "ChatPolicy",
     "ChatRule",
+    "CorruptStateError",
     "CursorDiffResult",
+    "FrameErrorKind",
     "MessageCursorStore",
-    "OpenedChatSnapshot",
+    "MessagePageSnapshot",
+    "OverlapStatus",
     "P0GuardConfig",
     "PER_CHAT_GUARDED_PARAMS",
     "PinnedWhitelistRadar",
@@ -85,10 +102,15 @@ __all__ = [
     "PolicyMode",
     "ProductionWeChatRadarAdapter",
     "READ_ONLY_TOOL_ALLOWLIST",
+    "ReadOnlyProfile",
     "RedBadgeDetection",
+    "STRICT_READ_ONLY_BASE_TOOLS",
+    "SelectedChatHeader",
+    "SharedCooldownTracker",
     "SidebarFrame",
     "SidebarRowObservation",
     "SidebarSweepAdapter",
+    "StagedCursorUpdate",
     "TitleMappingCache",
     "TitleMappingEntry",
     "add_p0_cli_arguments",
@@ -98,8 +120,11 @@ __all__ = [
     "compute_message_base_hash",
     "config_from_cli_args",
     "configure_mcp_server_from_args",
+    "configure_mcp_server_from_env",
     "detect_row_red_badge",
+    "effective_readonly_tools",
     "extract_attachment_clues",
+    "file_lock",
     "find_local_attachments",
     "is_screen_locked_or_black",
     "is_wechat_red_rgb",
@@ -109,5 +134,6 @@ __all__ = [
     "parse_bool_flag",
     "parse_inline_allow_chats",
     "parse_size_to_bytes",
+    "quarantine_corrupt_file",
     "reset_p0_guard",
 ]

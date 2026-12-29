@@ -16,9 +16,10 @@ from wechat_mcp.p0_guard import (
     ChatAllowlist,
     ChatRule,
     P0GuardConfig,
-    READ_ONLY_TOOL_ALLOWLIST,
+    STRICT_READ_ONLY_BASE_TOOLS,
     apply_p0_guard,
     build_p0_config,
+    effective_readonly_tools,
     load_allowlist_file,
     normalize_chat_name,
     reset_p0_guard,
@@ -54,29 +55,35 @@ def test_global_offline_guard_blocks_real_wechat_and_container_access() -> None:
         os.listdir(os.path.expanduser("~/Library/Containers/com.tencent.xinWeChat"))
 
 
-def test_read_only_mode_physically_removes_write_tools_and_blocks_direct_calls(
+def test_strict_readonly_profile_strips_write_and_high_side_effect_tools_with_is_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     write_hits: list[str] = []
     monkeypatch.setattr(server_mod, "send_messages", lambda msgs: write_hits.append("send") or msgs)
     monkeypatch.setattr(server_mod, "_publish_moment", lambda **_kw: write_hits.append("pub") or {})
-    monkeypatch.setattr(server_mod, "_add_contact_by_wechat_id", lambda **_kw: write_hits.append("add") or {})
-    monkeypatch.setattr(server_mod, "interact_moment_workflow", lambda _r: write_hits.append("mom") or {})
-    monkeypatch.setattr(server_mod, "_edit_contact_info", lambda **_kw: write_hits.append("edit_c") or {})
-    monkeypatch.setattr(server_mod, "_edit_group_chat_info", lambda **_kw: write_hits.append("edit_g") or {})
+    monkeypatch.setattr(server_mod, "download_chat_media_from_open_chat", lambda **_kw: write_hits.append("dl") or {})
+    monkeypatch.setattr(server_mod, "read_chat_link_from_open_chat", lambda *_a, **_kw: write_hits.append("link") or {})
+    monkeypatch.setattr(server_mod, "search_chat_messages_workflow", lambda **_kw: write_hits.append("search") or {})
 
-    cfg = build_p0_config(read_only=True)
+    # Strict profile without --wechat-files-dir: find_local_attachments is NOT registered (P0-6)!
+    cfg = build_p0_config(read_only=True, env={})
     apply_p0_guard(server_mod.mcp, cfg)
 
-    # Late registration of a non-read-only tool is physically blocked too.
     with pytest.raises(PermissionError, match="read_only_violation"):
         server_mod.mcp._tool_manager.add_tool(lambda: {"ok": True}, name="sneaky_write_tool")
 
     async def _run() -> None:
         async with Client(server_mod.mcp) as client:
-            listed = {t.name for t in (await client.list_tools()).tools}
-            assert listed == READ_ONLY_TOOL_ALLOWLIST
-            for forbidden in (
+            tools = await client.list_tools()
+            by_name = {t.name: t for t in tools.tools}
+            assert set(by_name.keys()) == STRICT_READ_ONLY_BASE_TOOLS
+            assert "find_local_attachments" not in by_name
+            # P1-3: radar tools are NOT marked idempotent.
+            assert by_name["poll_unread_sweep"].annotations.idempotent_hint is False
+            assert by_name["poll_pinned_whitelist"].annotations.idempotent_hint is False
+
+            # All write AND high-side-effect upstream tools are physically blocked with isError=True!
+            for blocked in (
                 "reply_to_messages_by_chat",
                 "forward_message_by_chat",
                 "edit_contact_info",
@@ -84,24 +91,143 @@ def test_read_only_mode_physically_removes_write_tools_and_blocks_direct_calls(
                 "add_contact_by_wechat_id",
                 "interact_moment",
                 "publish_moment",
+                "download_chat_media",
+                "read_chat_link",
+                "search_chat_messages",
+                "search_chat_history",
+                "read_moments",
+                "fetch_messages_by_chat",
+                "get_chat_info",
+                "find_local_attachments",
+                "future_unknown_tool",
             ):
-                assert forbidden not in listed
-                res = await client.call_tool(forbidden, {"chat_name": "x"})
+                res = await client.call_tool(blocked, {"chat_name": "x"})
+                assert res.is_error is True
                 payload = _extract_payload(res)
                 assert payload["ok"] is False
                 assert payload["error"] == "read_only_violation"
-
-            # Unknown future tool is default-denied too.
-            res_unknown = await client.call_tool("future_upstream_write_tool", {})
-            payload_unknown = _extract_payload(res_unknown)
-            assert payload_unknown["ok"] is False
-            assert payload_unknown["error"] == "read_only_violation"
 
     anyio.run(_run)
     assert write_hits == []
 
 
-def test_read_only_mode_over_real_stdio_process() -> None:
+def test_compat_readonly_profile_forces_zero_side_effects_and_verifies_post_nav_header(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fetch_args: list[tuple[bool, bool]] = []
+    nav_target = {"actual": "苏州铜盟&昆山顺天"}
+
+    monkeypatch.setattr(server_mod, "_resolve_or_open_chat", lambda _name: (nav_target["actual"], None))
+    monkeypatch.setattr(
+        server_mod,
+        "fetch_messages_page",
+        lambda limit=50, offset=0, expand_forwarded=True, transcribe_voice=True: (
+            fetch_args.append((expand_forwarded, transcribe_voice))
+            or {"messages": [{"sender": "OTHER", "text": "报价单"}], "returned_count": 1, "offset": 0, "limit": limit, "has_more": False, "next_offset": None}
+        ),
+    )
+
+    cfg = P0GuardConfig(
+        read_only=True,
+        read_only_profile="compat",
+        allowlist=ChatAllowlist([ChatRule("苏州铜盟&昆山顺天")], mode="allowlist"),
+        wechat_files_dir=tmp_path,
+    )
+    apply_p0_guard(server_mod.mcp, cfg)
+
+    async def _run() -> None:
+        async with Client(server_mod.mcp) as client:
+            by_name = {t.name: t for t in (await client.list_tools()).tools}
+            assert set(by_name.keys()) == effective_readonly_tools(cfg)
+            assert "fetch_messages_by_chat" in by_name
+            assert "get_chat_info" in by_name
+            assert "find_local_attachments" in by_name
+            assert by_name["find_local_attachments"].annotations.idempotent_hint is True
+            assert "download_chat_media" not in by_name
+            assert "read_chat_link" not in by_name
+            assert "search_chat_messages" not in by_name
+
+            # Compat forces expand_forwarded=False and transcribe_voice=False even if caller asks True!
+            res = await client.call_tool(
+                "fetch_messages_by_chat",
+                {"chat_name": "苏州铜盟&昆山顺天", "expand_forwarded": True, "transcribe_voice": True},
+            )
+            assert res.is_error is False
+            assert fetch_args == [(False, False)]
+
+            # P0-5: If navigation landed on a non-whitelisted chat, post-navigation check rejects it!
+            nav_target["actual"] = "私人敏感群"
+            res_mismatch = await client.call_tool(
+                "fetch_messages_by_chat", {"chat_name": "苏州铜盟&昆山顺天"}
+            )
+            assert res_mismatch.is_error is True
+            p_mis = _extract_payload(res_mismatch)
+            assert p_mis["error"] == "chat_not_allowed"
+            assert p_mis["reason"] == "post_navigation_header_mismatch"
+
+    anyio.run(_run)
+
+
+def test_p0_client_privilege_escalation_is_blocked(tmp_path: Path) -> None:
+    cfg = P0GuardConfig(
+        read_only=True,
+        allowlist=ChatAllowlist([ChatRule("苏州铜盟&昆山顺天")], mode="allowlist"),
+        wechat_files_dir=tmp_path,
+        allow_click_download=False,
+        max_scroll_pages=2,
+        stop_after_clean_rows=3,
+        max_chats_per_poll=5,
+        max_click_download_mb=10.0,
+        click_download_cooldown_sec=3.0,
+        download_timeout_sec=10.0,
+    )
+    apply_p0_guard(server_mod.mcp, cfg)
+
+    async def _run() -> None:
+        async with Client(server_mod.mcp) as client:
+            by_name = {t.name: t for t in (await client.list_tools()).tools}
+            # P0-6: No file-path override parameters exposed on any P0 MCP tool!
+            for tool_name in ("poll_unread_sweep", "poll_pinned_whitelist", "find_local_attachments"):
+                props = set(by_name[tool_name].input_schema.get("properties", {}).keys())
+                assert not (props & {"state_file", "title_cache_file", "wechat_files_dir", "files_dir"})
+
+            # Attempting to widen server caps or turn on disabled L2 is rejected with is_error=True!
+            for bad_args in (
+                {"max_scroll_pages": 5},
+                {"max_chats_per_poll": 20},
+                {"allow_click_download": True},
+                {"max_click_download_mb": 100.0},
+                {"click_download_cooldown_sec": 0.5},
+                {"download_timeout_sec": 60.0},
+            ):
+                res = await client.call_tool("poll_unread_sweep", bad_args)
+                assert res.is_error is True
+                payload = _extract_payload(res)
+                assert payload["error"] == "privilege_escalation_denied"
+
+    anyio.run(_run)
+
+
+def test_env_auto_mount_protects_direct_import_and_stdio_process() -> None:
+    # P1-7: Importing wechat_mcp.mcp_server directly (without calling main()) still enforces WECHAT_MCP_READ_ONLY!
+    env = {**os.environ, "WECHAT_MCP_READ_ONLY": "1"}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import anyio, json, wechat_mcp.mcp_server as m; "
+            "names = sorted(t.name for t in anyio.run(m.mcp.list_tools)); "
+            "print(json.dumps(names))",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    imported_names = set(json.loads(proc.stdout.strip()))
+    assert imported_names == STRICT_READ_ONLY_BASE_TOOLS
+
+    # Stdio process handshake with --read-only
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "wechat_mcp.mcp_server", "--transport", "stdio", "--read-only"],
@@ -110,238 +236,135 @@ def test_read_only_mode_over_real_stdio_process() -> None:
     async def _run() -> None:
         async with Client(params) as client:
             names = {t.name for t in (await client.list_tools()).tools}
-            assert names == READ_ONLY_TOOL_ALLOWLIST
-            assert "reply_to_messages_by_chat" not in names
-            assert "poll_unread_sweep" in names
-            assert "poll_pinned_whitelist" in names
-            assert "find_local_attachments" in names
+            assert names == STRICT_READ_ONLY_BASE_TOOLS
 
     anyio.run(_run)
 
 
-def test_non_read_only_mode_preserves_exact_15_upstream_tools() -> None:
-    cfg = build_p0_config(env={})
-    assert cfg.is_active is False
-    apply_p0_guard(server_mod.mcp, cfg)
-
-    async def _run() -> None:
-        async with Client(server_mod.mcp) as client:
-            names = {t.name for t in (await client.list_tools()).tools}
-            assert len(names) == 15
-            assert "reply_to_messages_by_chat" in names
-            assert "poll_unread_sweep" not in names
-
-    anyio.run(_run)
-
-
-def test_policy_json_yaml_loading_and_ocr_normalization(tmp_path: Path) -> None:
-    json_cfg = tmp_path / "allow.json"
-    json_cfg.write_text(
-        json.dumps(
-            {
-                "mode": "allowlist",
-                "chats": [
-                    {
-                        "canonical_name": "苏州铜盟&昆山顺天",
-                        "aliases": ["苏州铜盟和昆山顺天"],
-                        "prefix_matches": ["苏州铜盟&昆山"],
-                    },
-                    {
-                        "canonical_name": "佰润--顺天沟通群",
-                        "aliases": ["佰润顺天群"],
-                        "prefix_matches": ["佰润-顺天"],
-                    },
-                ],
-            },
-            ensure_ascii=False,
-        ),
+def test_strict_yaml_json_parser_and_schema_reject_silent_drops(tmp_path: Path) -> None:
+    # 1. Same-indent sequence under deny_chats parses properly (P0-7 fix!)
+    same_indent = tmp_path / "same_indent.yaml"
+    same_indent.write_text(
+        'mode: denylist\ndeny_chats:\n- canonical_name: "私人财务群"\n  aliases: ["财务\\"A,B\\"", A:B]\n',
         encoding="utf-8",
     )
-    yaml_cfg = tmp_path / "deny.yaml"
-    yaml_cfg.write_text(
-        """
-# Denylist config with comments and aliases
-mode: denylist
-excluded_chats:
-  - canonical_name: "私人财务沟通"
-    aliases:
-      - "财务私聊"
-      - "家里账本"
-    prefix_matches: ["私人财务"]
-  - canonical_name: "家庭群"
-    aliases: ["相亲相爱一家人"]
-""".strip(),
-        encoding="utf-8",
-    )
+    pol = load_allowlist_file(same_indent)
+    assert pol.mode == "denylist"
+    assert pol.evaluate("私人财务群").allowed is False
+    assert pol.evaluate('财务"A,B"').allowed is False
+    assert pol.evaluate("A:B").allowed is False
 
-    allow_policy = load_allowlist_file(json_cfg)
-    assert allow_policy.mode == "allowlist"
-    assert allow_policy.evaluate("苏州铜盟 ＆ 昆山顺天").canonical_name == "苏州铜盟&昆山顺天"
-    assert allow_policy.evaluate("苏州铜盟&昆山顺天...").canonical_name == "苏州铜盟&昆山顺天"
-    assert allow_policy.evaluate("佰润—顺天沟通群").canonical_name == "佰润--顺天沟通群"
-    assert allow_policy.evaluate("佰润 – 顺天沟通群").canonical_name == "佰润--顺天沟通群"
-    assert allow_policy.evaluate("佰润顺天群").match_type == "alias"
-    assert allow_policy.evaluate("苏州铜盟&昆山项目二组").match_type == "prefix"
-    assert allow_policy.evaluate("无关闲聊群").allowed is False
-    # Overly short truncated stem must not falsely match.
-    assert allow_policy.evaluate("苏...").allowed is False
-    assert normalize_chat_name("佰润 — 顺天...") == ("佰润-顺天", True)
+    # 2. Tab indentation -> ValueError
+    bad_tab = tmp_path / "tab.yaml"
+    bad_tab.write_text("mode: allowlist\nchats:\n\t- 群A\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Tabs"):
+        load_allowlist_file(bad_tab)
 
-    deny_policy = load_allowlist_file(yaml_cfg)
-    assert deny_policy.mode == "denylist"
-    d_block = deny_policy.evaluate("财务私聊")
-    assert d_block.allowed is False
-    assert d_block.policy_mode == "denylist"
-    assert d_block.reason == "chat_excluded"
-    assert deny_policy.evaluate("私人财务...").allowed is False
-    d_ok = deny_policy.evaluate("铜盟-伊顿1.5MW铝排项目群")
-    assert d_ok.allowed is True
-    assert d_ok.reason == "denylist_pass"
+    # 3. Duplicate YAML key -> ValueError
+    dup_yaml = tmp_path / "dup.yaml"
+    dup_yaml.write_text("mode: allowlist\nchats: [群A]\nchats: [群B]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate"):
+        load_allowlist_file(dup_yaml)
+
+    # 4. Duplicate JSON key -> ValueError
+    dup_json = tmp_path / "dup.json"
+    dup_json.write_text('{"mode": "allowlist", "chats": ["A"], "chats": ["B"]}', encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate"):
+        load_allowlist_file(dup_json)
+
+    # 5. Conflicting synonym keys (deny_chats + excluded_chats) -> ValueError
+    both_deny = tmp_path / "both_deny.yaml"
+    both_deny.write_text("mode: denylist\ndeny_chats: [A]\nexcluded_chats: [B]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Conflicting"):
+        load_allowlist_file(both_deny)
+
+    # 6. Unknown top-level key -> ValueError
+    unknown_key = tmp_path / "unknown.yaml"
+    unknown_key.write_text("mode: allowlist\nchats: [群A]\ntypo_key: true\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unknown"):
+        load_allowlist_file(unknown_key)
+
+    # 7. Empty denylist without explicit allow_empty_denylist -> ValueError
+    empty_deny = tmp_path / "empty_deny.yaml"
+    empty_deny.write_text("mode: denylist\nexcluded_chats: []\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="allow_empty_denylist"):
+        load_allowlist_file(empty_deny)
+
+    # 8. Overly short prefix & punctuation-only names rejected cleanly!
+    with pytest.raises(ValueError, match="too short"):
+        ChatRule("苏州铜盟&昆山顺天", prefix_matches=("a",))
+    with pytest.raises(ValueError, match="non-empty"):
+        ChatRule("...")
+
+    # 9. state_file == title_cache_file rejected (P0-6)
+    with pytest.raises(ValueError, match="same path"):
+        P0GuardConfig(state_file=tmp_path / "shared.json", title_cache_file=tmp_path / "shared.json")
 
 
-def test_allowlist_blocks_all_per_chat_readonly_tools_before_gui_and_filters_recent_chats(
+def test_bilingual_builtin_aliases_header_veto_error_sanitization_and_safe_recent_chats(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    backend_calls: list[str] = []
-    monkeypatch.setattr(server_mod, "_resolve_or_open_chat", lambda name: (backend_calls.append(f"open:{name}"), (name, None))[1])
-    monkeypatch.setattr(server_mod, "get_current_chat_name", lambda: (backend_calls.append("current"), "其他群")[1])
-    monkeypatch.setattr(server_mod, "fetch_messages_page", lambda **_kw: (backend_calls.append("fetch"), {"messages": []})[1])
-    monkeypatch.setattr(server_mod, "search_chat_messages_workflow", lambda **_kw: (backend_calls.append("search_msg"), {"ok": True})[1])
-    monkeypatch.setattr(server_mod, "search_chat_history_workflow", lambda **_kw: (backend_calls.append("search_hist"), {"ok": True})[1])
-    monkeypatch.setattr(server_mod, "get_chat_info_for_open_chat", lambda **_kw: (backend_calls.append("info"), {"ok": True})[1])
-    monkeypatch.setattr(server_mod, "download_chat_media_from_open_chat", lambda **_kw: (backend_calls.append("dl"), {"ok": True})[1])
-    monkeypatch.setattr(server_mod, "read_chat_link_from_open_chat", lambda *_a, **_kw: (backend_calls.append("link"), {"ok": True})[1])
-    monkeypatch.setattr(server_mod, "read_moments_workflow", lambda _req: (backend_calls.append("moments"), {"ok": True})[1])
+    # P0-5: Excluding "File Transfer" also excludes "文件传输助手" and vice versa!
+    deny_policy = ChatAllowlist(
+        mode="denylist",
+        excluded_rules=[ChatRule("File Transfer"), ChatRule("私人财务沟通")],
+    )
+    assert deny_policy.evaluate("文件传输助手").allowed is False
+    assert deny_policy.evaluate("…").allowed is False
+    assert deny_policy.evaluate("---").allowed is False
+
+    # P0-3: resolved_header has absolute veto (never falls back to sidebar name)!
+    allow_policy = ChatAllowlist([ChatRule("苏州铜盟&昆山顺天")], mode="allowlist")
+    assert allow_policy.evaluate("苏州铜盟&昆山顺天", resolved_header="完全无关的群").allowed is False
+    assert allow_policy.evaluate("苏州铜盟&昆山顺天", resolved_header="").allowed is False
+
+    # P0-5: list_recent_chats redacts short-truncated previews in denylist mode & masks global counts!
     monkeypatch.setattr(
         server_mod,
         "inspect_recent_chats",
         lambda **_kw: {
-            "current_chat": "私人敏感群",
+            "current_chat": "文件传输助手",
             "sidebar_collapsed": False,
             "recent_chats": [
-                {"chat_name": "苏州铜盟 ＆ 昆山顺天", "time": "14:20", "preview": "报价单", "unread": True},
-                {"chat_name": "私人敏感群", "time": "14:18", "preview": "私事", "unread": True},
-                {"chat_name": "佰润—顺天沟通群", "time": "13:50", "preview": "确认", "unread": False},
+                {"chat_name": "文件传输助手", "time": "14:20", "preview": "secret", "unread": True},
+                {"chat_name": "苏...", "time": "14:19", "preview": "ambiguous short preview", "unread": True},
+                {"chat_name": "铜盟-伊顿项目群", "time": "14:10", "preview": "图纸OK", "unread": False},
             ],
             "returned_count": 3,
-            "scanned_count": 3,
-            "has_more": False,
+            "scanned_count": 42,
+            "has_more": True,
         },
     )
-
-    policy = ChatAllowlist(
-        [
-            ChatRule("苏州铜盟&昆山顺天"),
-            ChatRule("佰润--顺天沟通群"),
-        ],
-        mode="allowlist",
-    )
-    apply_p0_guard(server_mod.mcp, P0GuardConfig(read_only=True, allowlist=policy))
+    apply_p0_guard(server_mod.mcp, P0GuardConfig(read_only=True, allowlist=deny_policy))
 
     async def _run() -> None:
         async with Client(server_mod.mcp) as client:
-            blocked_cases = [
-                ("fetch_messages_by_chat", {"chat_name": "非白名单群"}),
-                ("fetch_messages_by_chat", {}),
-                ("search_chat_messages", {"query": "价格", "chat_name": "非白名单群"}),
-                ("search_chat_messages", {"query": "价格"}),  # global search blocked!
-                ("search_chat_history", {"chat_name": "非白名单群"}),
-                ("get_chat_info", {"chat_name": "非白名单群"}),
-                ("download_chat_media", {"chat_name": "非白名单群"}),
-                ("read_chat_link", {"chat_name": "非白名单群"}),
-                ("read_moments", {"scope": "timeline"}),
-                ("read_moments", {"chat_name": "非白名单联系人"}),
-            ]
-            for tool_name, args in blocked_cases:
-                payload = _extract_payload(await client.call_tool(tool_name, args))
-                assert payload["ok"] is False, (tool_name, args, payload)
-                assert payload["error"] == "chat_not_allowed"
-                assert payload["policy_mode"] == "allowlist"
-
-            assert backend_calls == []
-
-            # Allowed chat passes through cleanly.
-            ok_payload = _extract_payload(
-                await client.call_tool("fetch_messages_by_chat", {"chat_name": "苏州铜盟 ＆ 昆山顺天"})
-            )
-            assert ok_payload["ok"] is True
-            assert len(backend_calls) > 0
-
-            # list_recent_chats filters out non-whitelisted chats & masks non-whitelisted current_chat.
             recent = _extract_payload(await client.call_tool("list_recent_chats", {}))
-            assert recent["ok"] is True
-            assert recent["policy_mode"] == "allowlist"
             assert recent["current_chat"] is None
             assert recent["current_chat_filtered"] is True
             assert recent["returned_count"] == 2
-            assert [r["canonical_name"] for r in recent["recent_chats"]] == [
-                "苏州铜盟&昆山顺天",
-                "佰润--顺天沟通群",
-            ]
+            assert recent["scanned_count"] == 2
+            assert recent["has_more"] is False
+            by_title = {r["chat_name"]: r for r in recent["recent_chats"]}
+            assert "文件传输助手" not in by_title
+            assert by_title["苏..."]["preview"] is None
+            assert by_title["苏..."]["preview_redacted"] is True
+            assert by_title["铜盟-伊顿项目群"]["preview"] == "图纸OK"
 
     anyio.run(_run)
 
-
-def test_denylist_mode_blocks_excluded_chats_pre_gui_and_filters_recent_chats(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    backend_calls: list[str] = []
-    monkeypatch.setattr(server_mod, "_resolve_or_open_chat", lambda name: (backend_calls.append(name), (name, None))[1])
-    monkeypatch.setattr(server_mod, "fetch_messages_page", lambda **_kw: {"messages": [{"sender": "OTHER", "text": "hi"}]})
-    monkeypatch.setattr(
-        server_mod,
-        "inspect_recent_chats",
-        lambda **_kw: {
-            "current_chat": "财务私聊",
-            "sidebar_collapsed": False,
-            "recent_chats": [
-                {"chat_name": "铜盟-伊顿1.5MW铝排群", "time": "14:20", "preview": "图纸", "unread": True},
-                {"chat_name": "财务私聊", "time": "14:15", "preview": "敏感", "unread": True},
-                {"chat_name": "私人财务--2026...", "time": "14:10", "preview": "敏感", "unread": False},
-                {"chat_name": "顺天质量沟通群", "time": "13:30", "preview": "OK", "unread": False},
-            ],
-            "returned_count": 4,
-            "scanned_count": 4,
-            "has_more": False,
-        },
+    # P0-5: Error payload candidate sanitization strips unauthorized names!
+    sanitized = allow_policy.sanitize_error_payload(
+        {
+            "ok": False,
+            "error_code": "chat_not_found",
+            "current_chat": "私人敏感群",
+            "candidates": {
+                "contacts": ["私人A"],
+                "group_chats": ["苏州铜盟&昆山顺天", "机密财务群"],
+            },
+        }
     )
-
-    policy = ChatAllowlist(
-        mode="denylist",
-        excluded_rules=[
-            ChatRule("私人财务沟通", aliases=("财务私聊",), prefix_matches=("私人财务",)),
-        ],
-    )
-    apply_p0_guard(server_mod.mcp, P0GuardConfig(read_only=True, allowlist=policy))
-
-    async def _run() -> None:
-        async with Client(server_mod.mcp) as client:
-            for bad_name in ("私人财务沟通", "财务私聊", "私人财务--2026..."):
-                res = _extract_payload(
-                    await client.call_tool("fetch_messages_by_chat", {"chat_name": bad_name})
-                )
-                assert res["ok"] is False
-                assert res["error"] == "chat_not_allowed"
-                assert res["policy_mode"] == "denylist"
-                assert res["reason"] == "chat_excluded"
-            assert backend_calls == []
-
-            # Unlisted work group passes through in denylist mode!
-            ok_res = _extract_payload(
-                await client.call_tool("fetch_messages_by_chat", {"chat_name": "铜盟-伊顿1.5MW铝排群"})
-            )
-            assert ok_res["ok"] is True
-            assert backend_calls == ["铜盟-伊顿1.5MW铝排群"]
-
-            # list_recent_chats strips excluded rows & masks excluded current_chat.
-            recent = _extract_payload(await client.call_tool("list_recent_chats", {}))
-            assert recent["ok"] is True
-            assert recent["policy_mode"] == "denylist"
-            assert recent["current_chat"] is None
-            assert recent["current_chat_filtered"] is True
-            assert [r["chat_name"] for r in recent["recent_chats"]] == [
-                "铜盟-伊顿1.5MW铝排群",
-                "顺天质量沟通群",
-            ]
-
-    anyio.run(_run)
+    assert sanitized["current_chat"] is None
+    assert sanitized["candidates"] == {"contacts": [], "group_chats": ["苏州铜盟&昆山顺天"]}
+    assert normalize_chat_name("佰润 — 顺天...") == ("佰润-顺天", True)

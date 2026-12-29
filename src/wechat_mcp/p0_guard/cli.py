@@ -1,7 +1,7 @@
 """
 [INPUT]: 依赖 Python 标准库 argparse、json、sys、typing；依赖 attachments.py、config.py、cursor_store.py、pinned_radar.py、server_guard.py、title_cache.py
-[OUTPUT]: 导出 add_p0_cli_arguments、config_from_cli_args、configure_mcp_server_from_args、maybe_run_p0_cli_command、main
-[POS]: p0_guard 的命令行入口与参数装配层，为 mcp_server.py 提供极简挂载钩子及独立 CLI 巡检模式
+[OUTPUT]: 导出 add_p0_cli_arguments、config_from_cli_args、configure_mcp_server_from_args、configure_mcp_server_from_env、maybe_run_p0_cli_command、main
+[POS]: p0_guard 的命令行入口、环境变量自动挂载工厂与独立 CLI 巡检模式（错误路径严格返回非 0 退出码）
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
 from __future__ import annotations
@@ -20,7 +20,7 @@ from .pinned_radar import (
     SidebarSweepAdapter,
 )
 from .server_guard import apply_p0_guard
-from .title_cache import TitleMappingCache
+from .title_cache import CorruptStateError, TitleMappingCache
 
 
 def add_p0_cli_arguments(parser: argparse.ArgumentParser) -> None:
@@ -30,7 +30,13 @@ def add_p0_cli_arguments(parser: argparse.ArgumentParser) -> None:
         "--read-only",
         action="store_true",
         default=None,
-        help="Physically disable all write/interactive tools (default-deny read-only allowlist)",
+        help="Physically disable write and high-side-effect tools (default-deny)",
+    )
+    group.add_argument(
+        "--read-only-profile",
+        choices=["strict", "compat"],
+        default=None,
+        help="Read-only tool surface: strict (default patrol-only) or compat (adds bounded fetch/info)",
     )
     group.add_argument(
         "--enable-p0-tools",
@@ -65,6 +71,12 @@ def add_p0_cli_arguments(parser: argparse.ArgumentParser) -> None:
         "--deny-chats-file",
         default=None,
         help="Path to JSON/YAML chat denylist config file",
+    )
+    group.add_argument(
+        "--allow-empty-denylist",
+        action="store_true",
+        default=None,
+        help="Explicitly permit an empty denylist (otherwise rejected to prevent silent config drop)",
     )
     group.add_argument(
         "--state-file",
@@ -155,7 +167,7 @@ def add_p0_cli_arguments(parser: argparse.ArgumentParser) -> None:
     group.add_argument(
         "--dry-run",
         action="store_true",
-        help="Compute incremental results without advancing persisted cursor/cache files",
+        help="Compute incremental results without advancing persisted cursor/cache files or L2 clicks",
     )
     group.add_argument(
         "--message-limit",
@@ -171,11 +183,13 @@ def config_from_cli_args(
     """Build `P0GuardConfig` from parsed `argparse.Namespace` + environment variables."""
     return build_p0_config(
         read_only=getattr(args, "read_only", None),
+        read_only_profile=getattr(args, "read_only_profile", None),
         policy_mode=getattr(args, "policy_mode", None),
         allow_chats=getattr(args, "allow_chats", None),
         allow_chats_file=getattr(args, "allow_chats_file", None),
         deny_chats=getattr(args, "deny_chats", None),
         deny_chats_file=getattr(args, "deny_chats_file", None),
+        allow_empty_denylist=getattr(args, "allow_empty_denylist", None),
         state_file=getattr(args, "state_file", None),
         title_cache_file=getattr(args, "title_cache_file", None),
         wechat_files_dir=getattr(args, "wechat_files_dir", None),
@@ -191,6 +205,23 @@ def config_from_cli_args(
         enable_p0_tools=getattr(args, "enable_p0_tools", None),
         env=env,
     )
+
+
+def configure_mcp_server_from_env(
+    mcp_server: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+    radar_adapter: SidebarSweepAdapter | None = None,
+) -> P0GuardConfig:
+    """
+    Auto-mount P0 guard from `WECHAT_MCP_*` environment variables at module import time
+    so hosts importing `mcp_server.mcp` directly cannot bypass env-configured read-only protection.
+    No-op when no P0 environment variables are set.
+    """
+    config = build_p0_config(env=env)
+    if config.is_active:
+        apply_p0_guard(mcp_server, config, radar_adapter=radar_adapter)
+    return config
 
 
 def configure_mcp_server_from_args(
@@ -213,19 +244,31 @@ def maybe_run_p0_cli_command(
     env: Mapping[str, str] | None = None,
     radar_adapter: SidebarSweepAdapter | None = None,
     stdout: Any = None,
-) -> bool:
+) -> int | None:
     """
     Execute one-shot CLI modes (`--poll-unread-sweep`, `--poll-pinned`,
-    `--find-attachments`) if requested, returning True when handled.
+    `--find-attachments`) if requested, returning an integer exit code (`0` on ok,
+    `1` on failure, `2` on invalid config) or `None` if no one-shot mode was requested.
     """
     poll_sweep = bool(getattr(args, "poll_unread_sweep", False))
     poll_pinned = bool(getattr(args, "poll_pinned", False))
     find_query = getattr(args, "find_attachments", None)
     if not (poll_sweep or poll_pinned or find_query is not None):
-        return False
+        return None
 
     out = sys.stdout if stdout is None else stdout
-    config = config_from_cli_args(args, env=env)
+    try:
+        config = config_from_cli_args(args, env=env)
+    except ValueError as exc:
+        out.write(
+            json.dumps(
+                {"ok": False, "error": "invalid_config", "message": str(exc)},
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n"
+        )
+        return 2
 
     if find_query is not None:
         if config.wechat_files_dir is None:
@@ -234,13 +277,14 @@ def maybe_run_p0_cli_command(
                 "error": "files_dir_not_configured",
                 "message": "Provide --wechat-files-dir or WECHAT_MCP_FILES_DIR.",
             }
-        else:
-            payload = find_local_attachments(
-                config.wechat_files_dir,
-                filename_query=find_query or None,
-            )
+            out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            return 1
+        payload = find_local_attachments(
+            config.wechat_files_dir,
+            filename_query=find_query or None,
+        )
         out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-        return True
+        return 0 if payload.get("ok") else 1
 
     if config.allowlist is None:
         payload = {
@@ -249,50 +293,58 @@ def maybe_run_p0_cli_command(
             "message": "Provide --allow-chats/--allow-chats-file or --deny-chats/--deny-chats-file.",
         }
         out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-        return True
+        return 1
 
     adapter = radar_adapter if radar_adapter is not None else ProductionWeChatRadarAdapter()
-    cursor_store = MessageCursorStore(config.state_file)
-    title_cache = (
-        TitleMappingCache(config.title_cache_file)
-        if config.title_cache_file is not None
-        else None
-    )
-    retriever = (
-        AttachmentRetriever(
+    try:
+        cursor_store = MessageCursorStore(config.state_file)
+        title_cache = (
+            TitleMappingCache(config.title_cache_file)
+            if config.title_cache_file is not None
+            else None
+        )
+        retriever = AttachmentRetriever(
             config.wechat_files_dir,
             allow_click_download=config.allow_click_download,
+            supports_click_download=bool(getattr(adapter, "supports_click_download", False)),
             max_click_download_mb=config.max_click_download_mb,
             click_download_cooldown_sec=config.click_download_cooldown_sec,
             download_timeout_sec=config.download_timeout_sec,
             click_callback=adapter.click_attachment_card,
         )
-        if config.wechat_files_dir is not None
-        else None
-    )
-    radar = PinnedWhitelistRadar(
-        config.allowlist,
-        adapter,
-        cursor_store=cursor_store,
-        title_cache=title_cache,
-        attachment_retriever=retriever,
-        min_action_delay_sec=config.min_action_delay_sec,
-        max_action_delay_sec=config.max_action_delay_sec,
-    )
-    dry_run = bool(getattr(args, "dry_run", False))
-    msg_limit = int(getattr(args, "message_limit", 50))
-    if poll_pinned:
-        payload = radar.poll_pinned_whitelist(message_limit=msg_limit, dry_run=dry_run)
-    else:
-        payload = radar.poll_unread_sweep(
-            max_scroll_pages=config.max_scroll_pages,
-            stop_after_clean_rows=config.stop_after_clean_rows,
-            max_chats_per_poll=config.max_chats_per_poll,
-            message_limit=msg_limit,
-            dry_run=dry_run,
+        radar = PinnedWhitelistRadar(
+            config.allowlist,
+            adapter,
+            cursor_store=cursor_store,
+            title_cache=title_cache,
+            attachment_retriever=retriever,
+            min_action_delay_sec=config.min_action_delay_sec,
+            max_action_delay_sec=config.max_action_delay_sec,
         )
+        dry_run = bool(getattr(args, "dry_run", False))
+        msg_limit = int(getattr(args, "message_limit", 50))
+        payload = (
+            radar.poll_pinned_whitelist(message_limit=msg_limit, dry_run=dry_run)
+            if poll_pinned
+            else radar.poll_unread_sweep(
+                max_scroll_pages=config.max_scroll_pages,
+                stop_after_clean_rows=config.stop_after_clean_rows,
+                max_chats_per_poll=config.max_chats_per_poll,
+                message_limit=msg_limit,
+                dry_run=dry_run,
+            )
+        )
+    except CorruptStateError as exc:
+        payload = {
+            "ok": False,
+            "error": "corrupt_state",
+            "error_code": "corrupt_state",
+            "message": str(exc),
+            "quarantine_path": str(exc.quarantine_path) if exc.quarantine_path else None,
+        }
+
     out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-    return True
+    return 0 if payload.get("ok") else 1
 
 
 def main(
@@ -307,8 +359,8 @@ def main(
     )
     add_p0_cli_arguments(parser)
     args = parser.parse_args(list(argv) if argv is not None else None)
-    handled = maybe_run_p0_cli_command(args, radar_adapter=radar_adapter, stdout=stdout)
-    if not handled:
+    rc = maybe_run_p0_cli_command(args, radar_adapter=radar_adapter, stdout=stdout)
+    if rc is None:
         parser.print_help()
         return 2
-    return 0
+    return rc

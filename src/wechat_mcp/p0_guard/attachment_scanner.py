@@ -1,7 +1,7 @@
 """
-[INPUT]: 依赖 Python 标准库 dataclasses、datetime、difflib、hashlib、os、pathlib、re、typing、unicodedata
-[OUTPUT]: 导出 DEFAULT_SUPPORTED_EXTENSIONS、AttachmentClue、parse_size_to_bytes、extract_attachment_clues、compute_file_sha256、mtime_to_iso、iter_candidate_files、score_attachment_candidate、find_local_attachments
-[POS]: p0_guard 的纯本地磁盘只读附件扫描与模糊评分器；被 attachments.py（L1/L2/L3 管线）与 server_guard.py 调用
+[INPUT]: 依赖 Python 标准库 dataclasses、datetime、difflib、hashlib、os、pathlib、re、time、typing、unicodedata
+[OUTPUT]: 导出 DEFAULT_SUPPORTED_EXTENSIONS、AttachmentClue、parse_size_to_bytes、extract_attachment_clues、compute_file_sha256_verified、mtime_to_iso、iter_candidate_files、score_attachment_candidate、find_local_attachments
+[POS]: p0_guard 的纯本地只读附件扫描与模糊评分器，强制结构化文件卡线索、年月目录优先、访问预算/超时截断与双 stat 哈希校验
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
 from __future__ import annotations
@@ -13,7 +13,8 @@ import hashlib
 import os
 from pathlib import Path
 import re
-from typing import Any, Mapping, Sequence
+import time
+from typing import Any, Callable, Mapping, Sequence
 import unicodedata
 
 DEFAULT_SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
@@ -51,7 +52,8 @@ _FILENAME_IN_TEXT_RE = re.compile(
     r"(?P<name>[^\s\[\]()（）<>\"'：:]{1,180}?\.(?:pdf|xlsx|xls|xlsm|xlsb|csv|docx|doc|pptx|ppt|txt|md|zip|rar|7z|png|jpe?g|webp))",
     re.IGNORECASE,
 )
-_FILE_PREFIX_RE = re.compile(r"^\s*[\[【(]?(?:file|文件)[\]】)]?\s*", re.IGNORECASE)
+_FILE_CARD_MARKER_RE = re.compile(r"^\s*[\[【(](?:file|文件)[\]】)]\s*", re.IGNORECASE)
+_YEAR_MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
 
 
 def parse_size_to_bytes(raw: Any) -> int | None:
@@ -100,12 +102,53 @@ def _is_temp_or_hidden(path: Path) -> bool:
     return any(lowered.endswith(suf) for suf in _TEMP_SUFFIXES)
 
 
-def compute_file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(65536):
-            h.update(chunk)
-    return h.hexdigest()
+def compute_file_sha256_verified(
+    path: Path,
+    expected_stat: os.stat_result | None = None,
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[str, os.stat_result] | None:
+    """
+    Compute streaming SHA-256 while verifying open-fd identity (`st_ino`, `st_size`,
+    `st_mtime_ns`) both before and after hashing and enforcing `deadline`.
+    Returns `(hex_digest, final_stat)` or `None` if file mutated or deadline expired.
+    """
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        st_before = os.fstat(fd)
+        if st_before.st_size <= 0:
+            return None
+        if expected_stat is not None and (
+            st_before.st_ino != expected_stat.st_ino
+            or st_before.st_size != expected_stat.st_size
+            or st_before.st_mtime_ns != expected_stat.st_mtime_ns
+        ):
+            return None
+        h = hashlib.sha256()
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            while True:
+                if deadline is not None and clock() >= deadline:
+                    return None
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        st_after = os.fstat(fd)
+        if (
+            st_after.st_ino != st_before.st_ino
+            or st_after.st_size != st_before.st_size
+            or st_after.st_mtime_ns != st_before.st_mtime_ns
+        ):
+            return None
+        return (h.hexdigest(), st_after)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 def mtime_to_iso(mtime: float) -> str:
@@ -114,7 +157,7 @@ def mtime_to_iso(mtime: float) -> str:
 
 @dataclass(frozen=True)
 class AttachmentClue:
-    """Attachment metadata extracted from a WeChat message or explicit search query."""
+    """Structured attachment metadata extracted from a file card message or explicit query."""
 
     filename: str
     expected_ext: str | None = None
@@ -131,11 +174,25 @@ def extract_attachment_clues(
     *,
     reference_epoch: float | None = None,
 ) -> list[AttachmentClue]:
-    """Extract attachment clues from incremental WeChat messages."""
+    """
+    Extract attachment clues ONLY from structured file-card messages (`filename`,
+    `media_type == "file"`, or explicit `[File]` / `[文件]` card prefixes).
+    Plain conversational text mentioning a filename is never treated as an attachment.
+    """
     clues: list[AttachmentClue] = []
     for idx, msg in enumerate(messages):
         explicit_filename = msg.get("filename")
+        media_type = str(msg.get("media_type") or "").strip().casefold()
         text = str(msg.get("text") or "")
+
+        is_file_card = (
+            (isinstance(explicit_filename, str) and bool(explicit_filename.strip()))
+            or media_type == "file"
+            or bool(_FILE_CARD_MARKER_RE.match(text))
+        )
+        if not is_file_card:
+            continue
+
         declared_size = parse_size_to_bytes(msg.get("size_bytes") or msg.get("file_size"))
         if declared_size is None and text:
             declared_size = parse_size_to_bytes(text)
@@ -144,7 +201,8 @@ def extract_attachment_clues(
         if isinstance(explicit_filename, str) and explicit_filename.strip():
             filename = explicit_filename.strip()
         else:
-            m = _FILENAME_IN_TEXT_RE.search(_FILE_PREFIX_RE.sub("", text))
+            cleaned = _FILE_CARD_MARKER_RE.sub("", text)
+            m = _FILENAME_IN_TEXT_RE.search(cleaned)
             if m is not None:
                 filename = m.group("name").strip()
 
@@ -171,29 +229,52 @@ def iter_candidate_files(
     *,
     allowed_extensions: frozenset[str] = DEFAULT_SUPPORTED_EXTENSIONS,
     max_files: int = 5000,
-) -> list[tuple[Path, os.stat_result]]:
-    """Read-only recursive scan skipping hidden, temp/partial, and 0-byte files."""
-    root = Path(root_dir).expanduser()
+    max_entries_visited: int = 20000,
+    target_year_month: str | None = None,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[list[tuple[Path, os.stat_result]], bool]:
+    """
+    Bounded read-only directory scan prioritizing `target_year_month` (YYYY-MM) folders,
+    enforcing total visited-entry and wall-clock budgets, and skipping symlinks/temp/0-byte files.
+    Returns `(candidates, scan_truncated)`.
+    """
+    root = Path(root_dir).expanduser().resolve(strict=False)
     if not root.exists() or not root.is_dir():
-        return []
+        return ([], False)
 
     found: list[tuple[Path, os.stat_result]] = []
+    visited = 0
+    truncated = False
     stack: list[Path] = [root]
-    while stack and len(found) < max_files:
+
+    while stack:
+        if deadline is not None and clock() >= deadline:
+            truncated = True
+            break
         cur = stack.pop()
         try:
             with os.scandir(cur) as it:
                 entries = list(it)
         except OSError:
             continue
+
+        subdirs: list[Path] = []
         for entry in entries:
-            if len(found) >= max_files:
+            visited += 1
+            if visited > max_entries_visited or len(found) >= max_files:
+                truncated = True
+                break
+            if deadline is not None and (visited % 128 == 0) and clock() >= deadline:
+                truncated = True
                 break
             entry_path = Path(entry.path)
             try:
+                if entry.is_symlink():
+                    continue
                 if entry.is_dir(follow_symlinks=False):
                     if not entry.name.startswith("."):
-                        stack.append(entry_path)
+                        subdirs.append(entry_path)
                     continue
                 if not entry.is_file(follow_symlinks=False) or _is_temp_or_hidden(entry_path):
                     continue
@@ -204,7 +285,23 @@ def iter_candidate_files(
                     found.append((entry_path, st))
             except OSError:
                 continue
-    return found
+
+        if truncated:
+            break
+
+        # Sort subdirectories so target YYYY-MM (and newest YYYY-MM) are popped FIRST (LIFO stack).
+        def _dir_priority(p: Path) -> tuple[int, str]:
+            name = p.name
+            if target_year_month and name == target_year_month:
+                return (3, name)
+            if _YEAR_MONTH_RE.match(name):
+                return (2, name)
+            return (1, name)
+
+        subdirs.sort(key=_dir_priority)
+        stack.extend(subdirs)
+
+    return (found, truncated)
 
 
 def score_attachment_candidate(
@@ -225,6 +322,14 @@ def score_attachment_candidate(
     if time_window_sec is not None and clue.reference_epoch is not None:
         if abs(st.st_mtime - clue.reference_epoch) > time_window_sec:
             return (0.0, "outside_time_window")
+
+    # Reject stale same-named files whose size strongly contradicts declared card size!
+    if clue.declared_size_bytes and clue.declared_size_bytes > 0:
+        rel_diff = abs(st.st_size - clue.declared_size_bytes) / float(clue.declared_size_bytes)
+        if rel_diff > 0.25:
+            return (0.0, "size_mismatch")
+    else:
+        rel_diff = None
 
     score, reason = 0.0, "no_match"
     if cand_name.casefold() == clue_name.casefold():
@@ -259,12 +364,8 @@ def score_attachment_candidate(
     if score <= 0.0:
         return (0.0, reason)
 
-    if clue.declared_size_bytes and clue.declared_size_bytes > 0:
-        rel_diff = abs(st.st_size - clue.declared_size_bytes) / float(clue.declared_size_bytes)
-        if rel_diff <= 0.08:
-            score = min(1.0, score + 0.04)
-        elif rel_diff > 0.50:
-            score = max(0.0, score - 0.15)
+    if rel_diff is not None and rel_diff <= 0.08:
+        score = min(1.0, score + 0.04)
     if clue.reference_epoch is not None and time_window_sec and time_window_sec > 0:
         if abs(st.st_mtime - clue.reference_epoch) <= time_window_sec * 0.25:
             score = min(1.0, score + 0.02)
@@ -282,18 +383,31 @@ def find_local_attachments(
     time_window_sec: float | None = None,
     min_confidence: float = 0.65,
     limit: int = 20,
+    max_entries_visited: int = 20000,
+    scan_timeout_sec: float | None = None,
 ) -> dict[str, Any]:
     """Pure local read-only scanner for WeChat 4.x plaintext files under `files_dir`."""
-    root = Path(files_dir).expanduser()
+    root = Path(files_dir).expanduser().resolve(strict=False)
     if not root.exists() or not root.is_dir():
         return {
             "ok": True,
             "files_dir": str(root),
             "matches": [],
             "returned_count": 0,
+            "scan_truncated": False,
             "download_pending": True,
             "pending_reason": "files_dir_not_found",
         }
+
+    eff_ref_epoch = (
+        reference_epoch
+        if reference_epoch is not None
+        else (time.time() if time_window_sec is not None else None)
+    )
+    target_ym = (
+        datetime.fromtimestamp(eff_ref_epoch or time.time(), tz=timezone.utc).strftime("%Y-%m")
+    )
+    deadline = (time.monotonic() + scan_timeout_sec) if scan_timeout_sec else None
 
     if extension and extension.strip():
         norm_ext = extension.strip().casefold()
@@ -301,7 +415,13 @@ def find_local_attachments(
     else:
         ext_filter = DEFAULT_SUPPORTED_EXTENSIONS
 
-    candidates = iter_candidate_files(root, allowed_extensions=ext_filter)
+    candidates, scan_truncated = iter_candidate_files(
+        root,
+        allowed_extensions=ext_filter,
+        max_entries_visited=max_entries_visited,
+        target_year_month=target_ym,
+        deadline=deadline,
+    )
     results: list[dict[str, Any]] = []
 
     if filename_query and filename_query.strip():
@@ -309,7 +429,7 @@ def find_local_attachments(
             filename=filename_query.strip(),
             expected_ext=next(iter(ext_filter)) if len(ext_filter) == 1 else None,
             declared_size_bytes=declared_size_bytes,
-            reference_epoch=reference_epoch,
+            reference_epoch=eff_ref_epoch,
         )
         scored = [
             (conf, st.st_mtime, reason, path, st)
@@ -319,13 +439,17 @@ def find_local_attachments(
         ]
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
         for conf, _, reason, path, st in scored[: max(1, limit)]:
+            hashed = compute_file_sha256_verified(path, st, deadline=deadline)
+            if hashed is None:
+                continue
+            digest, final_st = hashed
             results.append(
                 {
                     "path": str(path.resolve()),
                     "filename": path.name,
-                    "size_bytes": st.st_size,
-                    "sha256": compute_file_sha256(path),
-                    "mtime_iso": mtime_to_iso(st.st_mtime),
+                    "size_bytes": final_st.st_size,
+                    "sha256": digest,
+                    "mtime_iso": mtime_to_iso(final_st.st_mtime),
                     "match_confidence": conf,
                     "match_reason": reason,
                     "retrieval_tier": "L1",
@@ -337,18 +461,22 @@ def find_local_attachments(
             (p, st)
             for p, st in candidates
             if time_window_sec is None
-            or reference_epoch is None
-            or abs(st.st_mtime - reference_epoch) <= time_window_sec
+            or eff_ref_epoch is None
+            or abs(st.st_mtime - eff_ref_epoch) <= time_window_sec
         ]
         filtered.sort(key=lambda item: item[1].st_mtime, reverse=True)
         for path, st in filtered[: max(1, limit)]:
+            hashed = compute_file_sha256_verified(path, st, deadline=deadline)
+            if hashed is None:
+                continue
+            digest, final_st = hashed
             results.append(
                 {
                     "path": str(path.resolve()),
                     "filename": path.name,
-                    "size_bytes": st.st_size,
-                    "sha256": compute_file_sha256(path),
-                    "mtime_iso": mtime_to_iso(st.st_mtime),
+                    "size_bytes": final_st.st_size,
+                    "sha256": digest,
+                    "mtime_iso": mtime_to_iso(final_st.st_mtime),
                     "match_confidence": 1.0,
                     "match_reason": "recent_disk_scan",
                     "retrieval_tier": "L1",
@@ -361,6 +489,7 @@ def find_local_attachments(
         "files_dir": str(root),
         "matches": results,
         "returned_count": len(results),
+        "scan_truncated": scan_truncated,
         "download_pending": len(results) == 0,
         **({"pending_reason": "not_found_on_disk"} if len(results) == 0 else {}),
     }

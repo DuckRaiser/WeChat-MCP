@@ -149,6 +149,25 @@ def _block_real_wechat_gui_and_container(
     monkeypatch.setattr(os, "scandir", _guarded_scandir)
     monkeypatch.setattr(os, "listdir", _guarded_listdir)
 
+    if strict_p0_test:
+        import builtins
+
+        orig_open = builtins.open
+        orig_stat = os.stat
+
+        def _guarded_open(file, *args, **kwargs):
+            if isinstance(file, (str, bytes, os.PathLike)):
+                _check_not_real_wechat_container(file)
+            return orig_open(file, *args, **kwargs)
+
+        def _guarded_stat(path, *args, **kwargs):
+            if isinstance(path, (str, bytes, os.PathLike)):
+                _check_not_real_wechat_container(path)
+            return orig_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "open", _guarded_open)
+        monkeypatch.setattr(os, "stat", _guarded_stat)
+
 
 def make_snapshot(
     image_1x: Image.Image,

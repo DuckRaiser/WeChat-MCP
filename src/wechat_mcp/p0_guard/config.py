@@ -1,26 +1,29 @@
 """
-[INPUT]: 依赖 Python 标准库 dataclasses、json、os、pathlib、typing；依赖 allowlist.py 的 ChatAllowlist、ChatRule、PolicyMode；依赖 yaml_loader.py 的 parse_simple_yaml
-[OUTPUT]: 导出 P0GuardConfig、parse_bool_flag、load_allowlist_file、parse_inline_allow_chats、build_p0_config
-[POS]: p0_guard 的配置加载层，统一解析 CLI 参数、环境变量及 JSON/YAML 白名单/黑名单双模式配置
+[INPUT]: 依赖 Python 标准库 dataclasses、os、pathlib、typing；依赖 allowlist.py 的 ChatAllowlist、ChatRule、PolicyMode；依赖 yaml_loader.py 的 parse_simple_yaml、parse_strict_json
+[OUTPUT]: 导出 ReadOnlyProfile、P0GuardConfig、parse_bool_flag、load_allowlist_file、parse_inline_allow_chats、build_p0_config
+[POS]: p0_guard 的严格单语义配置加载层，校验 Schema/路径隔离并合并 CLI 与 WECHAT_MCP_* 环境变量
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
 import os
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 from .allowlist import ChatAllowlist, ChatRule, PolicyMode
-from .yaml_loader import parse_simple_yaml
+from .yaml_loader import parse_simple_yaml, parse_strict_json
+
+ReadOnlyProfile = Literal["strict", "compat"]
 
 ENV_READ_ONLY = "WECHAT_MCP_READ_ONLY"
+ENV_READ_ONLY_PROFILE = "WECHAT_MCP_READ_ONLY_PROFILE"
 ENV_POLICY_MODE = "WECHAT_MCP_POLICY_MODE"
 ENV_ALLOW_CHATS = "WECHAT_MCP_ALLOW_CHATS"
 ENV_ALLOW_CHATS_FILE = "WECHAT_MCP_ALLOW_CHATS_FILE"
 ENV_DENY_CHATS = "WECHAT_MCP_DENY_CHATS"
 ENV_DENY_CHATS_FILE = "WECHAT_MCP_DENY_CHATS_FILE"
+ENV_ALLOW_EMPTY_DENYLIST = "WECHAT_MCP_ALLOW_EMPTY_DENYLIST"
 ENV_RADAR_STATE_FILE = "WECHAT_MCP_RADAR_STATE_FILE"
 ENV_TITLE_CACHE_FILE = "WECHAT_MCP_TITLE_CACHE_FILE"
 ENV_FILES_DIR = "WECHAT_MCP_FILES_DIR"
@@ -37,6 +40,11 @@ ENV_P0_TOOLS = "WECHAT_MCP_P0_TOOLS"
 
 _TRUE_TOKENS = frozenset({"1", "true", "yes", "on"})
 _FALSE_TOKENS = frozenset({"0", "false", "no", "off", ""})
+
+_ALLOW_KEYS = ("chats", "allow_chats", "whitelist", "rules")
+_DENY_KEYS = ("excluded_chats", "deny_chats", "blacklist", "excluded")
+_TOP_LEVEL_KEYS = frozenset({"mode", "allow_empty_denylist", *_ALLOW_KEYS, *_DENY_KEYS})
+_RULE_ITEM_KEYS = frozenset({"canonical_name", "name", "aliases", "prefix_matches"})
 
 
 def parse_bool_flag(raw: Any, *, default: bool = False) -> bool:
@@ -59,23 +67,25 @@ def _parse_rule_list(data: Any) -> list[ChatRule]:
     rules: list[ChatRule] = []
     for item in data:
         if isinstance(item, str):
-            if item.strip():
-                rules.append(ChatRule(canonical_name=item.strip()))
+            rules.append(ChatRule(canonical_name=item))
         elif isinstance(item, dict):
-            canonical = item.get("canonical_name") or item.get("name")
-            if not isinstance(canonical, str) or not canonical.strip():
-                raise ValueError(f"Chat rule entry missing canonical_name: {item!r}")
-            aliases_raw = item.get("aliases") or []
-            prefixes_raw = item.get("prefix_matches") or []
+            unknown = set(item.keys()) - _RULE_ITEM_KEYS
+            if unknown:
+                raise ValueError(f"Unknown keys in chat rule entry: {sorted(unknown)}")
+            if "canonical_name" in item and "name" in item:
+                raise ValueError("Specify either 'canonical_name' or 'name', not both")
+            canonical = item.get("canonical_name") if "canonical_name" in item else item.get("name")
+            if not isinstance(canonical, str):
+                raise ValueError(f"Chat rule entry missing string canonical_name: {item!r}")
+            aliases_raw = item.get("aliases", [])
+            prefixes_raw = item.get("prefix_matches", [])
             if not isinstance(aliases_raw, list) or not isinstance(prefixes_raw, list):
-                raise ValueError(
-                    f"aliases and prefix_matches must be lists for {canonical!r}"
-                )
+                raise ValueError(f"aliases and prefix_matches must be lists for {canonical!r}")
             rules.append(
                 ChatRule(
                     canonical_name=canonical,
-                    aliases=tuple(str(x) for x in aliases_raw if x is not None),
-                    prefix_matches=tuple(str(x) for x in prefixes_raw if x is not None),
+                    aliases=tuple(aliases_raw),
+                    prefix_matches=tuple(prefixes_raw),
                 )
             )
         else:
@@ -84,71 +94,105 @@ def _parse_rule_list(data: Any) -> list[ChatRule]:
 
 
 def _parse_policy_payload(
-    data: Any, *, default_mode: PolicyMode = "allowlist"
+    data: Any,
+    *,
+    default_mode: PolicyMode = "allowlist",
+    allow_empty_denylist_override: bool = False,
 ) -> tuple[PolicyMode, list[ChatRule], list[ChatRule]]:
     if isinstance(data, list):
         parsed = _parse_rule_list(data)
-        return (
-            ("denylist", [], parsed)
-            if default_mode == "denylist"
-            else ("allowlist", parsed, [])
-        )
+        if default_mode == "denylist":
+            if not parsed and not allow_empty_denylist_override:
+                raise ValueError(
+                    "Denylist config has no excluded rules; set allow_empty_denylist=true to permit an empty denylist"
+                )
+            return ("denylist", [], parsed)
+        return ("allowlist", parsed, [])
+
     if not isinstance(data, dict):
         raise ValueError("Policy config must be a JSON/YAML object or list")
 
+    unknown_top = set(data.keys()) - _TOP_LEVEL_KEYS
+    if unknown_top:
+        raise ValueError(f"Unknown top-level keys in policy config: {sorted(unknown_top)}")
+
+    present_allow_keys = [k for k in _ALLOW_KEYS if k in data]
+    present_deny_keys = [k for k in _DENY_KEYS if k in data]
+    if len(present_allow_keys) > 1:
+        raise ValueError(f"Conflicting allowlist keys present together: {present_allow_keys}")
+    if len(present_deny_keys) > 1:
+        raise ValueError(f"Conflicting denylist keys present together: {present_deny_keys}")
+    if present_allow_keys and present_deny_keys:
+        raise ValueError(
+            f"Cannot mix allowlist keys {present_allow_keys} with denylist keys {present_deny_keys}"
+        )
+
+    raw_allow_empty = data.get("allow_empty_denylist", False)
+    if not isinstance(raw_allow_empty, bool):
+        raise ValueError("allow_empty_denylist must be a boolean")
+    allow_empty_deny = raw_allow_empty or allow_empty_denylist_override
+
     raw_mode = data.get("mode")
     if raw_mode is None:
-        has_deny = any(k in data for k in ("excluded_chats", "deny_chats", "blacklist"))
-        has_allow = any(k in data for k in ("chats", "allow_chats", "whitelist", "rules"))
-        mode: PolicyMode = "denylist" if (has_deny and not has_allow) else default_mode
+        if present_deny_keys:
+            mode: PolicyMode = "denylist"
+        elif present_allow_keys:
+            mode = "allowlist"
+        else:
+            mode = default_mode
     else:
         mode_str = str(raw_mode).strip().casefold()
         if mode_str not in ("allowlist", "denylist"):
             raise ValueError(f"Unsupported policy mode in config: {raw_mode!r}")
         mode = mode_str  # type: ignore[assignment]
 
-    allow_rules: list[ChatRule] = []
-    deny_rules: list[ChatRule] = []
-    for key in ("chats", "allow_chats", "whitelist", "rules"):
-        if key in data and data[key] is not None:
-            allow_rules.extend(_parse_rule_list(data[key]))
-            break
-    for key in ("excluded_chats", "deny_chats", "blacklist", "excluded"):
-        if key in data and data[key] is not None:
-            deny_rules.extend(_parse_rule_list(data[key]))
-            break
-    if mode == "denylist" and not deny_rules and allow_rules:
-        deny_rules, allow_rules = allow_rules, []
+    if mode == "allowlist" and present_deny_keys:
+        raise ValueError(f"mode='allowlist' cannot be paired with {present_deny_keys}")
+    if mode == "denylist" and present_allow_keys:
+        raise ValueError(f"mode='denylist' cannot be paired with {present_allow_keys}")
+
+    allow_rules = _parse_rule_list(data[present_allow_keys[0]]) if present_allow_keys else []
+    deny_rules = _parse_rule_list(data[present_deny_keys[0]]) if present_deny_keys else []
+
+    if mode == "denylist" and not deny_rules and not allow_empty_deny:
+        raise ValueError(
+            "mode='denylist' requires at least one excluded chat rule unless allow_empty_denylist=true"
+        )
     return mode, allow_rules, deny_rules
 
 
 def load_allowlist_file(
-    path: str | Path, *, default_mode: PolicyMode = "allowlist"
+    path: str | Path,
+    *,
+    default_mode: PolicyMode = "allowlist",
+    allow_empty_denylist: bool = False,
 ) -> ChatAllowlist:
-    """Load an allowlist or denylist policy from a JSON or YAML (`.yaml`/`.yml`) file."""
+    """Load an allowlist/denylist policy using a single strict JSON/YAML semantic parser."""
     file_path = Path(path).expanduser()
     text = file_path.read_text(encoding="utf-8")
     suffix = file_path.suffix.casefold()
     if suffix == ".json":
-        data = json.loads(text)
+        data = parse_strict_json(text)
     elif suffix in (".yaml", ".yml"):
-        try:
-            import yaml  # type: ignore[import-not-found]
-        except ImportError:
-            data = parse_simple_yaml(text)
-        else:
-            data = yaml.safe_load(text)
+        # Always use our deterministic strict parser (zero drift with/without PyYAML).
+        data = parse_simple_yaml(text)
     else:
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
+        stripped = text.lstrip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            data = parse_strict_json(text)
+        else:
             data = parse_simple_yaml(text)
-    mode, allow_rules, deny_rules = _parse_policy_payload(data, default_mode=default_mode)
+
+    mode, allow_rules, deny_rules = _parse_policy_payload(
+        data,
+        default_mode=default_mode,
+        allow_empty_denylist_override=allow_empty_denylist,
+    )
     return ChatAllowlist(allow_rules, mode=mode, excluded_rules=deny_rules)
 
 
 def parse_inline_allow_chats(values: Sequence[str] | str | None) -> list[ChatRule]:
-    """Parse inline `--allow-chats` / `--deny-chats` specifications."""
+    """Parse inline `--allow-chats` / `--deny-chats` specifications strictly."""
     if values is None:
         return []
     raw_items = [values] if isinstance(values, str) else list(values)
@@ -158,7 +202,9 @@ def parse_inline_allow_chats(values: Sequence[str] | str | None) -> list[ChatRul
         if not s:
             continue
         if s.startswith("[") or s.startswith("{"):
-            _, a_rules, d_rules = _parse_policy_payload(json.loads(s))
+            _, a_rules, d_rules = _parse_policy_payload(
+                parse_strict_json(s), allow_empty_denylist_override=True
+            )
             rules.extend(a_rules or d_rules)
             continue
         for piece in s.replace("\n", ",").split(","):
@@ -167,11 +213,18 @@ def parse_inline_allow_chats(values: Sequence[str] | str | None) -> list[ChatRul
     return rules
 
 
+def _resolve_server_path(raw: str | Path | None) -> Path | None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    return Path(raw).expanduser().resolve(strict=False)
+
+
 @dataclass(frozen=True)
 class P0GuardConfig:
     """Resolved runtime configuration for the P0 independent guard and radar layer."""
 
     read_only: bool = False
+    read_only_profile: ReadOnlyProfile = "strict"
     allowlist: ChatAllowlist | None = None
     state_file: Path | None = None
     title_cache_file: Path | None = None
@@ -186,6 +239,13 @@ class P0GuardConfig:
     min_action_delay_sec: float = 0.0
     max_action_delay_sec: float = 0.0
     enable_p0_tools: bool = False
+
+    def __post_init__(self) -> None:
+        if self.read_only_profile not in ("strict", "compat"):
+            raise ValueError(f"Unsupported read_only_profile: {self.read_only_profile!r}")
+        if self.state_file is not None and self.title_cache_file is not None:
+            if self.state_file.expanduser().resolve(strict=False) == self.title_cache_file.expanduser().resolve(strict=False):
+                raise ValueError("state_file and title_cache_file must not resolve to the same path")
 
     @property
     def is_active(self) -> bool:
@@ -203,11 +263,13 @@ class P0GuardConfig:
 def build_p0_config(
     *,
     read_only: bool | None = None,
+    read_only_profile: ReadOnlyProfile | None = None,
     policy_mode: PolicyMode | None = None,
     allow_chats: Sequence[str] | None = None,
     allow_chats_file: str | Path | None = None,
     deny_chats: Sequence[str] | None = None,
     deny_chats_file: str | Path | None = None,
+    allow_empty_denylist: bool | None = None,
     state_file: str | Path | None = None,
     title_cache_file: str | Path | None = None,
     wechat_files_dir: str | Path | None = None,
@@ -223,12 +285,18 @@ def build_p0_config(
     enable_p0_tools: bool | None = None,
     env: Mapping[str, str] | None = None,
 ) -> P0GuardConfig:
-    """Merge explicit CLI flags with `WECHAT_MCP_*` environment variables."""
+    """Merge explicit CLI flags with `WECHAT_MCP_*` environment variables strictly."""
     environ = os.environ if env is None else env
 
     resolved_read_only = (
         read_only if read_only is not None else parse_bool_flag(environ.get(ENV_READ_ONLY))
     )
+    profile_raw = read_only_profile or environ.get(ENV_READ_ONLY_PROFILE) or "strict"
+    profile_norm = str(profile_raw).strip().casefold()
+    if profile_norm not in ("strict", "compat"):
+        raise ValueError(f"Invalid read_only_profile: {profile_raw!r}")
+    resolved_profile: ReadOnlyProfile = profile_norm  # type: ignore[assignment]
+
     resolved_enable_tools = (
         enable_p0_tools
         if enable_p0_tools is not None
@@ -239,6 +307,11 @@ def build_p0_config(
         if allow_click_download is not None
         else parse_bool_flag(environ.get(ENV_ALLOW_CLICK_DOWNLOAD))
     )
+    resolved_empty_deny = (
+        allow_empty_denylist
+        if allow_empty_denylist is not None
+        else parse_bool_flag(environ.get(ENV_ALLOW_EMPTY_DENYLIST))
+    )
 
     explicit_mode_raw = policy_mode or environ.get(ENV_POLICY_MODE)
     explicit_mode: PolicyMode | None = None
@@ -248,53 +321,68 @@ def build_p0_config(
             raise ValueError(f"Invalid policy mode: {explicit_mode_raw!r}")
         explicit_mode = m  # type: ignore[assignment]
 
-    allow_rules: list[ChatRule] = []
-    deny_rules: list[ChatRule] = []
-    policy_configured = explicit_mode is not None
-    detected_mode: PolicyMode = explicit_mode or "allowlist"
-
     allow_file = allow_chats_file or environ.get(ENV_ALLOW_CHATS_FILE)
-    if allow_file:
-        policy_configured = True
-        loaded = load_allowlist_file(allow_file, default_mode=detected_mode)
-        if explicit_mode is None:
-            detected_mode = loaded.mode
-        allow_rules.extend(loaded.rules)
-        deny_rules.extend(loaded.excluded_rules)
-
     deny_file = deny_chats_file or environ.get(ENV_DENY_CHATS_FILE)
-    if deny_file:
-        policy_configured = True
-        if explicit_mode is None:
-            detected_mode = "denylist"
-        loaded_deny = load_allowlist_file(deny_file, default_mode="denylist")
-        deny_rules.extend(loaded_deny.excluded_rules or loaded_deny.rules)
-
     inline_allow = list(allow_chats) if allow_chats else (
         [environ[ENV_ALLOW_CHATS]] if environ.get(ENV_ALLOW_CHATS) else []
     )
-    if inline_allow:
-        policy_configured = True
-        allow_rules.extend(parse_inline_allow_chats(inline_allow))
-
     inline_deny = list(deny_chats) if deny_chats else (
         [environ[ENV_DENY_CHATS]] if environ.get(ENV_DENY_CHATS) else []
     )
+
+    has_allow_source = bool(allow_file or inline_allow)
+    has_deny_source = bool(deny_file or inline_deny)
+
+    allow_rules: list[ChatRule] = []
+    deny_rules: list[ChatRule] = []
+    detected_mode: PolicyMode = explicit_mode or "allowlist"
+    policy_configured = explicit_mode is not None or has_allow_source or has_deny_source
+
+    if allow_file:
+        loaded = load_allowlist_file(
+            allow_file,
+            default_mode=detected_mode,
+            allow_empty_denylist=resolved_empty_deny,
+        )
+        if explicit_mode is not None and loaded.mode != explicit_mode:
+            raise ValueError(
+                f"Policy file mode {loaded.mode!r} conflicts with explicit --policy-mode={explicit_mode!r}"
+            )
+        detected_mode = loaded.mode
+        allow_rules.extend(loaded.rules)
+        deny_rules.extend(loaded.excluded_rules)
+
+    if deny_file:
+        if explicit_mode == "allowlist":
+            raise ValueError("Cannot pass --deny-chats-file when --policy-mode=allowlist")
+        detected_mode = "denylist"
+        loaded_deny = load_allowlist_file(
+            deny_file,
+            default_mode="denylist",
+            allow_empty_denylist=resolved_empty_deny,
+        )
+        deny_rules.extend(loaded_deny.excluded_rules)
+
+    if inline_allow:
+        allow_rules.extend(parse_inline_allow_chats(inline_allow))
     if inline_deny:
-        policy_configured = True
-        if explicit_mode is None:
-            detected_mode = "denylist"
+        if explicit_mode == "allowlist":
+            raise ValueError("Cannot pass --deny-chats when --policy-mode=allowlist")
+        detected_mode = "denylist"
         deny_rules.extend(parse_inline_allow_chats(inline_deny))
+
+    if allow_rules and deny_rules:
+        raise ValueError("Cannot mix allowlist and denylist chat rules simultaneously")
+    if policy_configured and detected_mode == "denylist" and not deny_rules and not resolved_empty_deny:
+        raise ValueError(
+            "denylist mode requires at least one excluded chat rule unless allow_empty_denylist=true"
+        )
 
     resolved_allowlist = (
         ChatAllowlist(allow_rules, mode=detected_mode, excluded_rules=deny_rules)
         if policy_configured
         else None
     )
-
-    def _opt_path(val: str | Path | None, env_key: str) -> Path | None:
-        raw = val or environ.get(env_key)
-        return Path(raw).expanduser() if raw else None
 
     def _opt_float(val: float | None, env_key: str, default: float) -> float:
         if val is not None:
@@ -326,10 +414,13 @@ def build_p0_config(
 
     return P0GuardConfig(
         read_only=resolved_read_only,
+        read_only_profile=resolved_profile,
         allowlist=resolved_allowlist,
-        state_file=_opt_path(state_file, ENV_RADAR_STATE_FILE),
-        title_cache_file=_opt_path(title_cache_file, ENV_TITLE_CACHE_FILE),
-        wechat_files_dir=_opt_path(wechat_files_dir, ENV_FILES_DIR),
+        state_file=_resolve_server_path(state_file or environ.get(ENV_RADAR_STATE_FILE)),
+        title_cache_file=_resolve_server_path(
+            title_cache_file or environ.get(ENV_TITLE_CACHE_FILE)
+        ),
+        wechat_files_dir=_resolve_server_path(wechat_files_dir or environ.get(ENV_FILES_DIR)),
         allow_click_download=resolved_allow_click,
         max_click_download_mb=max_mb,
         click_download_cooldown_sec=cooldown,

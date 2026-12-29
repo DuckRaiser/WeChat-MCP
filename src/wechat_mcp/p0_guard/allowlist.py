@@ -1,7 +1,7 @@
 """
 [INPUT]: 依赖 Python 标准库 dataclasses、re、typing、unicodedata
 [OUTPUT]: 导出 PolicyMode、ChatRule、AllowlistMatch、PolicyDecision、ChatAllowlist、ChatPolicy、normalize_chat_name
-[POS]: p0_guard 独立外挂层的会话名单门禁引擎，支持 allowlist 白名单与 denylist 黑名单排除双模式及 OCR 归一化匹配
+[POS]: p0_guard 的双模式会话名单门禁引擎，强化完整 Header 绝对否决权、中英内置别名等价、错误候选与预览防泄露过滤
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
 from __future__ import annotations
@@ -19,13 +19,21 @@ _DASH_RUN_RE = re.compile(r"\s*[-‐‑‒–—―−－~～_]+\s*")
 _AMP_RUN_RE = re.compile(r"\s*&\s*")
 _WS_RUN_RE = re.compile(r"\s+")
 _CJK_CHAR_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
+_PUNCT_ONLY_RE = re.compile(r"^[\W_]+$", re.UNICODE)
+
+# Built-in WeChat bilingual session aliases so excluding/allowing one covers all variants.
+_BUILTIN_ALIAS_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("File Transfer", "文件传输助手", "檔案傳輸助手"),
+    ("WeChat Team", "微信团队", "微信團隊"),
+    ("Weixin Pay", "WeChat Pay", "微信支付"),
+)
 
 
 def _has_cjk(text: str) -> bool:
     return bool(_CJK_CHAR_RE.search(text))
 
 
-def _min_prefix_len(text: str, *, truncated: bool = False) -> int:
+def min_prefix_len(text: str, *, truncated: bool = False) -> int:
     if _has_cjk(text):
         return 3 if truncated else 2
     return 5 if truncated else 4
@@ -35,11 +43,8 @@ def normalize_chat_name(raw: str) -> tuple[str, bool]:
     """
     Normalize a WeChat chat title deterministically for policy matching.
 
-    Applies NFKC normalization (converting full-width symbols such as `＆`/`－` to ASCII),
-    strips trailing sidebar truncation ellipses (`...`/`…`), normalizes dash/ampersand OCR
-    variants (`--`/`—`/`–` -> `-`, ` & ` -> `&`), collapses whitespace, and casefolds.
-
-    Returns `(normalized_text, was_truncated)`.
+    Returns `(normalized_text, was_truncated)`. Punctuation-only strings such as
+    `"..."` or `"---"` normalize to `""` so they are always rejected as invalid.
     """
     if not isinstance(raw, str):
         return ("", False)
@@ -59,24 +64,56 @@ def normalize_chat_name(raw: str) -> tuple[str, bool]:
     text = _DASH_RUN_RE.sub("-", text)
     text = _AMP_RUN_RE.sub("&", text)
     text = _WS_RUN_RE.sub(" ", text).strip()
-    return (text.casefold(), was_truncated)
+    norm = text.casefold()
+    if not norm or _PUNCT_ONLY_RE.match(norm):
+        return ("", was_truncated)
+    return (norm, was_truncated)
+
+
+def _expand_builtin_aliases(name: str) -> tuple[str, ...]:
+    norm, _ = normalize_chat_name(name)
+    if not norm:
+        return ()
+    for group in _BUILTIN_ALIAS_GROUPS:
+        group_norms = {normalize_chat_name(item)[0] for item in group}
+        if norm in group_norms:
+            return group
+    return ()
 
 
 @dataclass(frozen=True)
 class ChatRule:
-    """Single chat rule supporting canonical name, OCR aliases, and prefix matches."""
+    """Validated chat rule supporting canonical name, OCR aliases, and prefixes."""
 
     canonical_name: str
     aliases: tuple[str, ...] = ()
     prefix_matches: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        canonical = self.canonical_name.strip()
-        if not canonical:
-            raise ValueError("ChatRule.canonical_name must be a non-empty string")
+        canonical = self.canonical_name.strip() if isinstance(self.canonical_name, str) else ""
+        norm_canon, _ = normalize_chat_name(canonical)
+        if not canonical or not norm_canon:
+            raise ValueError(
+                f"ChatRule.canonical_name must remain non-empty after normalization: {self.canonical_name!r}"
+            )
+        cleaned_aliases: list[str] = []
+        for alias in self.aliases:
+            if not isinstance(alias, str) or not normalize_chat_name(alias)[0]:
+                raise ValueError(f"Invalid alias {alias!r} in ChatRule({canonical!r})")
+            cleaned_aliases.append(alias.strip())
+        cleaned_prefixes: list[str] = []
+        for prefix in self.prefix_matches:
+            if not isinstance(prefix, str):
+                raise ValueError(f"Invalid prefix {prefix!r} in ChatRule({canonical!r})")
+            norm_p, _ = normalize_chat_name(prefix)
+            if not norm_p or len(norm_p) < min_prefix_len(norm_p):
+                raise ValueError(
+                    f"prefix_matches entry {prefix!r} in ChatRule({canonical!r}) is empty or too short"
+                )
+            cleaned_prefixes.append(prefix.strip())
         object.__setattr__(self, "canonical_name", canonical)
-        object.__setattr__(self, "aliases", tuple(a.strip() for a in self.aliases if isinstance(a, str) and a.strip()))
-        object.__setattr__(self, "prefix_matches", tuple(p.strip() for p in self.prefix_matches if isinstance(p, str) and p.strip()))
+        object.__setattr__(self, "aliases", tuple(cleaned_aliases))
+        object.__setattr__(self, "prefix_matches", tuple(cleaned_prefixes))
 
 
 @dataclass(frozen=True)
@@ -99,7 +136,7 @@ class AllowlistMatch:
 
 @dataclass(frozen=True)
 class PolicyDecision:
-    """Structured authorization decision returned by `ChatAllowlist.evaluate`."""
+    """Structured authorization decision returned by `ChatAllowlist`."""
 
     allowed: bool
     policy_mode: PolicyMode
@@ -133,22 +170,31 @@ class _RuleMatcher:
 
         for rule in self.rules:
             norm_canon, _ = normalize_chat_name(rule.canonical_name)
-            if norm_canon:
-                self._canonical_index.setdefault(norm_canon, (rule, rule.canonical_name))
-                self._full_targets.append((norm_canon, rule, rule.canonical_name))
+            self._canonical_index.setdefault(norm_canon, (rule, rule.canonical_name))
+            self._full_targets.append((norm_canon, rule, rule.canonical_name))
+            for builtin_alias in _expand_builtin_aliases(rule.canonical_name):
+                nb, _ = normalize_chat_name(builtin_alias)
+                if nb and nb != norm_canon:
+                    self._alias_index.setdefault(nb, (rule, builtin_alias))
+                    self._full_targets.append((nb, rule, builtin_alias))
             for alias in rule.aliases:
                 norm_alias, _ = normalize_chat_name(alias)
-                if norm_alias:
-                    self._alias_index.setdefault(norm_alias, (rule, alias))
-                    self._full_targets.append((norm_alias, rule, alias))
+                self._alias_index.setdefault(norm_alias, (rule, alias))
+                self._full_targets.append((norm_alias, rule, alias))
+                for builtin_alias in _expand_builtin_aliases(alias):
+                    nb, _ = normalize_chat_name(builtin_alias)
+                    if nb and nb != norm_alias:
+                        self._alias_index.setdefault(nb, (rule, builtin_alias))
+                        self._full_targets.append((nb, rule, builtin_alias))
             for prefix in rule.prefix_matches:
                 norm_prefix, _ = normalize_chat_name(prefix)
-                if norm_prefix and len(norm_prefix) >= _min_prefix_len(norm_prefix):
-                    self._prefix_entries.append((norm_prefix, rule, prefix))
+                self._prefix_entries.append((norm_prefix, rule, prefix))
 
         self._prefix_entries.sort(key=lambda item: len(item[0]), reverse=True)
 
-    def match(self, raw_name: str | None, *, fail_closed_on_ambiguity: bool = True) -> AllowlistMatch | None:
+    def match(
+        self, raw_name: str | None, *, fail_closed_on_ambiguity: bool = True
+    ) -> AllowlistMatch | None:
         if not isinstance(raw_name, str) or not raw_name.strip():
             return None
         norm_input, was_truncated = normalize_chat_name(raw_name)
@@ -178,7 +224,7 @@ class _RuleMatcher:
                 return AllowlistMatch(rule.canonical_name, "prefix", raw_prefix, raw_name)
             return None
 
-        if was_truncated and len(norm_input) >= _min_prefix_len(norm_input, truncated=True):
+        if was_truncated and len(norm_input) >= min_prefix_len(norm_input, truncated=True):
             trunc_hits: dict[str, tuple[ChatRule, str]] = {}
             for norm_target, rule, raw_target in self._full_targets:
                 if norm_target.startswith(norm_input):
@@ -195,10 +241,8 @@ class _RuleMatcher:
 
 class ChatAllowlist:
     """
-    Dual-mode chat access policy supporting:
-    - `mode="allowlist"`: allow only chats matching `rules` (default-deny).
-    - `mode="denylist"`: allow all chats EXCEPT those matching `excluded_rules`
-      (anti-leakage OCR-tolerant matching on canonical/aliases/prefix/truncation).
+    Dual-mode chat access policy (`allowlist` | `denylist`) where an opened chat's
+    verified full Header has absolute veto authority over sidebar titles and cache.
     """
 
     def __init__(
@@ -214,8 +258,7 @@ class ChatAllowlist:
         rules_tuple = tuple(rules)
         excluded_tuple = tuple(excluded_rules)
         if mode == "denylist" and not excluded_tuple and rules_tuple:
-            excluded_tuple = rules_tuple
-            rules_tuple = ()
+            excluded_tuple, rules_tuple = rules_tuple, ()
         self._allow_matcher = _RuleMatcher(rules_tuple)
         self._deny_matcher = _RuleMatcher(excluded_tuple)
 
@@ -240,24 +283,68 @@ class ChatAllowlist:
         return tuple(rule.canonical_name for rule in self._deny_matcher.rules)
 
     def __len__(self) -> int:
-        if self._mode == "denylist":
-            return len(self._deny_matcher.rules)
-        return len(self._allow_matcher.rules)
+        return len(self._deny_matcher.rules if self._mode == "denylist" else self._allow_matcher.rules)
 
     def match(self, raw_name: str | None) -> AllowlistMatch | None:
-        """
-        Match `raw_name` against the allowlist rules (used in allowlist mode and
-        canonical resolution). In denylist mode, returns None unless an allow rule exists.
-        """
         return self._allow_matcher.match(raw_name, fail_closed_on_ambiguity=True)
 
     def match_excluded(self, raw_name: str | None) -> AllowlistMatch | None:
-        """
-        Match `raw_name` against denylist exclusion rules. Uses conservative matching
-        (`fail_closed_on_ambiguity=False`) so even an ambiguous truncated match to
-        excluded entries blocks rather than leaks.
-        """
         return self._deny_matcher.match(raw_name, fail_closed_on_ambiguity=False)
+
+    def evaluate_header(self, full_header: str | None) -> PolicyDecision:
+        """
+        Strict post-navigation authorization using ONLY the verified full Header title.
+        Never falls back to sidebar strings or cached titles.
+        """
+        hdr = full_header.strip() if isinstance(full_header, str) else ""
+        norm_hdr, _ = normalize_chat_name(hdr)
+        if not hdr or not norm_hdr:
+            return PolicyDecision(
+                allowed=False,
+                policy_mode=self._mode,
+                reason="missing_or_invalid_header",
+                canonical_name=None,
+                raw_input=hdr,
+            )
+
+        if self._mode == "allowlist":
+            hit = self.match(hdr)
+            if hit is not None:
+                return PolicyDecision(
+                    allowed=True,
+                    policy_mode="allowlist",
+                    reason="allowlist_match",
+                    canonical_name=hit.canonical_name,
+                    raw_input=hdr,
+                    match_type=hit.match_type,
+                    matched_pattern=hit.matched_pattern,
+                )
+            return PolicyDecision(
+                allowed=False,
+                policy_mode="allowlist",
+                reason="not_in_allowlist",
+                canonical_name=None,
+                raw_input=hdr,
+            )
+
+        deny_hit = self.match_excluded(hdr)
+        if deny_hit is not None:
+            return PolicyDecision(
+                allowed=False,
+                policy_mode="denylist",
+                reason="chat_excluded",
+                canonical_name=deny_hit.canonical_name,
+                raw_input=hdr,
+                match_type=deny_hit.match_type,
+                matched_pattern=deny_hit.matched_pattern,
+            )
+        return PolicyDecision(
+            allowed=True,
+            policy_mode="denylist",
+            reason="denylist_pass",
+            canonical_name=hdr,
+            raw_input=hdr,
+        )
 
     def evaluate(
         self,
@@ -265,103 +352,63 @@ class ChatAllowlist:
         *,
         resolved_header: str | None = None,
     ) -> PolicyDecision:
-        """Evaluate whether a chat is permitted under the active policy mode."""
-        primary_raw = raw_name if isinstance(raw_name, str) else ""
-        header_str = resolved_header.strip() if isinstance(resolved_header, str) else ""
+        """
+        Evaluate authorization. When `resolved_header` is supplied, it has absolute
+        authority (no fallback to `raw_name` if header is invalid or unauthorized).
+        """
+        if resolved_header is not None:
+            return self.evaluate_header(resolved_header)
 
-        if not primary_raw.strip() and not header_str:
-            return PolicyDecision(
-                allowed=False,
-                policy_mode=self._mode,
-                reason="missing_chat_name",
-                canonical_name=None,
-                raw_input=primary_raw,
-            )
-
-        if self._mode == "allowlist":
-            # Prefer full header when provided, then fall back to raw sidebar/input name.
-            for candidate in (header_str, primary_raw):
-                if not candidate.strip():
-                    continue
-                hit = self.match(candidate)
-                if hit is not None:
-                    return PolicyDecision(
-                        allowed=True,
-                        policy_mode="allowlist",
-                        reason="allowlist_match",
-                        canonical_name=hit.canonical_name,
-                        raw_input=primary_raw or header_str,
-                        match_type=hit.match_type,
-                        matched_pattern=hit.matched_pattern,
-                    )
-            return PolicyDecision(
-                allowed=False,
-                policy_mode="allowlist",
-                reason="not_in_allowlist",
-                canonical_name=None,
-                raw_input=primary_raw or header_str,
-            )
-
-        # Denylist mode: block if EITHER resolved_header OR raw_name matches excluded rules!
-        for candidate in (header_str, primary_raw):
-            if not candidate.strip():
-                continue
-            deny_hit = self.match_excluded(candidate)
-            if deny_hit is not None:
-                return PolicyDecision(
-                    allowed=False,
-                    policy_mode="denylist",
-                    reason="chat_excluded",
-                    canonical_name=deny_hit.canonical_name,
-                    raw_input=candidate,
-                    match_type=deny_hit.match_type,
-                    matched_pattern=deny_hit.matched_pattern,
-                )
-
-        # Not excluded -> permitted. Canonical name prefers full header over truncated raw.
-        effective_name = header_str or primary_raw.strip()
-        return PolicyDecision(
-            allowed=True,
-            policy_mode="denylist",
-            reason="denylist_pass",
-            canonical_name=effective_name,
-            raw_input=primary_raw or header_str,
-        )
+        primary = raw_name.strip() if isinstance(raw_name, str) else ""
+        norm, _ = normalize_chat_name(primary)
+        if not primary:
+            return PolicyDecision(False, self._mode, "missing_chat_name", None, "")
+        if not norm:
+            return PolicyDecision(False, self._mode, "invalid_chat_name", None, primary)
+        return self.evaluate_header(primary)
 
     def is_allowed(
-        self,
-        raw_name: str | None,
-        *,
-        resolved_header: str | None = None,
+        self, raw_name: str | None, *, resolved_header: str | None = None
     ) -> bool:
         return self.evaluate(raw_name, resolved_header=resolved_header).allowed
 
     def filter_recent_chats_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
         """
-        Filter `list_recent_chats` response according to the active policy mode:
-        - `allowlist`: keep only matching sessions and attach `canonical_name`.
-        - `denylist`: drop any session matching `excluded_chats`.
+        Filter `list_recent_chats` response without leaking unauthorized chats,
+        global session counts, or previews of ambiguous short-truncated rows.
         """
         if not isinstance(payload, dict) or not payload.get("ok"):
-            return payload
+            return self.sanitize_error_payload(payload) if isinstance(payload, dict) else payload
 
         result = dict(payload)
         result["policy_mode"] = self._mode
+        result["policy_filtered"] = True
         raw_rows = payload.get("recent_chats")
         if isinstance(raw_rows, list):
             filtered_rows: list[dict[str, Any]] = []
             for row in raw_rows:
                 if not isinstance(row, dict):
                     continue
-                decision = self.evaluate(row.get("chat_name"))
+                raw_title = row.get("chat_name")
+                decision = self.evaluate(raw_title if isinstance(raw_title, str) else None)
                 if not decision.allowed:
                     continue
                 enriched = dict(row)
                 if decision.canonical_name:
                     enriched["canonical_name"] = decision.canonical_name
+                # In denylist mode, redact previews of short-truncated titles whose full
+                # name cannot yet be proven distinct from excluded entries.
+                norm_t, was_trunc = normalize_chat_name(str(raw_title or ""))
+                if self._mode == "denylist" and was_trunc and len(norm_t) < min_prefix_len(
+                    norm_t, truncated=True
+                ):
+                    enriched["preview"] = None
+                    enriched["preview_redacted"] = True
                 filtered_rows.append(enriched)
             result["recent_chats"] = filtered_rows
             result["returned_count"] = len(filtered_rows)
+            result["scanned_count"] = len(filtered_rows)
+            result["has_more"] = False
             result["allowlist_filtered"] = True
 
         current_chat = payload.get("current_chat")
@@ -374,6 +421,25 @@ class ChatAllowlist:
                 result["current_chat_canonical"] = cur_decision.canonical_name
 
         return result
+
+    def sanitize_error_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Strip unauthorized chat names from error `candidates` and `current_chat`."""
+        cleaned = dict(payload)
+        cands = cleaned.get("candidates")
+        if isinstance(cands, dict):
+            new_cands: dict[str, Any] = {}
+            for bucket, items in cands.items():
+                if isinstance(items, list):
+                    new_cands[bucket] = [
+                        c for c in items if isinstance(c, str) and self.is_allowed(c)
+                    ]
+                else:
+                    new_cands[bucket] = items
+            cleaned["candidates"] = new_cands
+        cur = cleaned.get("current_chat")
+        if isinstance(cur, str) and not self.is_allowed(cur):
+            cleaned["current_chat"] = None
+        return cleaned
 
 
 ChatPolicy = ChatAllowlist

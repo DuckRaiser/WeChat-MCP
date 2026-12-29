@@ -55,6 +55,7 @@ from .operation_monitor import check_cancelled, report_progress
 from .p0_guard.cli import (
     add_p0_cli_arguments,
     configure_mcp_server_from_args,
+    configure_mcp_server_from_env,
     maybe_run_p0_cli_command,
 )
 from .publish_moment_utils import publish_moment as _publish_moment
@@ -2072,6 +2073,9 @@ def publish_moment(
             )
 
 
+configure_mcp_server_from_env(mcp)
+
+
 def main() -> None:
     """
     Entry point for the WeChat MCP server.
@@ -2102,8 +2106,9 @@ def main() -> None:
     add_p0_cli_arguments(parser)
 
     args = parser.parse_args()
-    if maybe_run_p0_cli_command(args):
-        return
+    p0_rc = maybe_run_p0_cli_command(args)
+    if p0_rc is not None:
+        raise SystemExit(p0_rc)
     configure_mcp_server_from_args(mcp, args)
 
     if args.mcp_debug:

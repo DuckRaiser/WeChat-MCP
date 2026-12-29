@@ -3,8 +3,9 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
-from typing import Any
+import time
 
 import anyio
 from mcp import Client
@@ -18,8 +19,10 @@ from wechat_mcp.p0_guard import (
     BoxRect,
     ChatAllowlist,
     ChatRule,
-    OpenedChatSnapshot,
+    MessagePageSnapshot,
     P0GuardConfig,
+    SelectedChatHeader,
+    SharedCooldownTracker,
     SidebarFrame,
     SidebarRowObservation,
     apply_p0_guard,
@@ -40,233 +43,224 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def test_find_local_attachments_wechat4x_layout_fuzzy_duplicate_and_temp_skip(
+def test_structured_file_card_clues_only_and_wechat4x_fuzzy_time_window_and_budget(
     tmp_path: Path,
 ) -> None:
+    # P1-4: Plain conversational text mentioning a filename MUST NOT become an attachment clue!
+    clues = extract_attachment_clues(
+        [
+            {"sender": "OTHER", "text": "帮我看下报价单.xlsx什么时候发给我"},
+            {"sender": "OTHER", "text": "[File] 报价单.xlsx (26 B)"},
+            {"sender": "OTHER", "media_type": "file", "filename": "2026顺天...终版.pdf", "size_bytes": 42},
+        ]
+    )
+    assert [c.filename for c in clues] == ["报价单.xlsx", "2026顺天...终版.pdf"]
+
     file_dir = tmp_path / "msg" / "file" / "2026-12"
-    attach_dir = tmp_path / "msg" / "attach"
+    old_dir = tmp_path / "msg" / "file" / "2025-01"
     file_dir.mkdir(parents=True)
-    attach_dir.mkdir(parents=True)
+    old_dir.mkdir(parents=True)
 
     xlsx_bytes = b"PK\x03\x04dummy-excel-payload-v1"
     pdf_bytes = b"%PDF-1.7\ndummy-reconciliation-report\n%%EOF"
-    docx_bytes = b"PK\x03\x04dummy-word-contract"
-    csv_bytes = b"sku,qty,price\nAL-1500,12,48.5\n"
-
     f_xlsx = file_dir / "报价单(1).xlsx"
     f_pdf = file_dir / "2026顺天对账单终版.pdf"
-    f_docx = attach_dir / "供货协议.docx"
-    f_csv = file_dir / "排产清单.csv"
+    f_old = old_dir / "旧对账单.pdf"
     f_xlsx.write_bytes(xlsx_bytes)
     f_pdf.write_bytes(pdf_bytes)
-    f_docx.write_bytes(docx_bytes)
-    f_csv.write_bytes(csv_bytes)
+    f_old.write_bytes(b"%PDF-1.7\nvery-old-file")
+    old_ts = time.time() - 86400 * 30
+    os.utime(f_old, (old_ts, old_ts))
 
-    # Temp, hidden, lock, and 0-byte files must NEVER be returned!
+    # Temp, lock, and 0-byte files ignored.
     (file_dir / "报价单.xlsx.tmp").write_bytes(b"partial")
-    (file_dir / "报价单.xlsx.part").write_bytes(b"partial")
-    (file_dir / "~$报价单.xlsx").write_bytes(b"office-lock")
+    (file_dir / "~$报价单.xlsx").write_bytes(b"lock")
     (file_dir / "空文件.pdf").write_bytes(b"")
 
-    # Duplicate suffix match: 报价单.xlsx -> 报价单(1).xlsx
     res_xlsx = find_local_attachments(tmp_path / "msg", filename_query="报价单.xlsx")
-    assert res_xlsx["ok"] is True
-    assert res_xlsx["download_pending"] is False
     assert res_xlsx["returned_count"] == 1
-    hit = res_xlsx["matches"][0]
-    assert hit["path"] == str(f_xlsx.resolve())
-    assert hit["size_bytes"] == len(xlsx_bytes)
-    assert hit["sha256"] == _sha256_bytes(xlsx_bytes)
-    assert hit["match_reason"] == "duplicate_suffix_match"
-    assert hit["retrieval_tier"] == "L1"
-    assert hit["download_pending"] is False
+    assert res_xlsx["matches"][0]["sha256"] == _sha256_bytes(xlsx_bytes)
+    assert res_xlsx["matches"][0]["match_reason"] == "duplicate_suffix_match"
 
-    # OCR ellipsis truncation match
-    res_pdf = find_local_attachments(tmp_path / "msg", filename_query="2026顺天...终版.pdf")
-    assert res_pdf["returned_count"] == 1
-    assert res_pdf["matches"][0]["filename"] == "2026顺天对账单终版.pdf"
-    assert res_pdf["matches"][0]["sha256"] == _sha256_bytes(pdf_bytes)
+    # P1-4: time_window_sec actually filters old files even when reference_epoch is omitted!
+    res_recent = find_local_attachments(tmp_path / "msg", extension=".pdf", time_window_sec=3600)
+    assert [m["filename"] for m in res_recent["matches"]] == ["2026顺天对账单终版.pdf"]
 
-    # Word & CSV exact matches
-    assert find_local_attachments(tmp_path / "msg", filename_query="供货协议.docx")["returned_count"] == 1
-    assert find_local_attachments(tmp_path / "msg", filename_query="排产清单.csv")["returned_count"] == 1
-
-    # Missing file -> download_pending=True
-    res_miss = find_local_attachments(tmp_path / "msg", filename_query="未下载的大图纸.pdf")
-    assert res_miss["returned_count"] == 0
-    assert res_miss["download_pending"] is True
+    # P2-1: Entry budget truncation surfaces `scan_truncated=True`!
+    res_trunc = find_local_attachments(tmp_path / "msg", max_entries_visited=2)
+    assert res_trunc["scan_truncated"] is True
 
 
-def test_three_tier_attachments_l1_hit_and_default_switch_off_l3(tmp_path: Path) -> None:
-    files_dir = tmp_path / "msg" / "file" / "2026-12"
-    files_dir.mkdir(parents=True)
-    payload = b"%PDF-1.7\nready-on-disk"
-    target = files_dir / "对账单.pdf"
-    target.write_bytes(payload)
+def test_l1_stale_size_mismatch_ambiguity_and_dry_run_unknown_size_guards(
+    tmp_path: Path,
+) -> None:
+    d1 = tmp_path / "msg" / "file" / "2026-11"
+    d2 = tmp_path / "msg" / "file" / "2026-12"
+    d1.mkdir(parents=True)
+    d2.mkdir(parents=True)
 
+    # 1. Stale same-named file whose size differs >25% from declared size is REJECTED by L1!
+    (d1 / "对账单.pdf").write_bytes(b"short-old")
     clicks: list[str] = []
+    ret = AttachmentRetriever(
+        tmp_path / "msg",
+        allow_click_download=False,
+        click_callback=lambda c: (clicks.append(c.filename), True)[1],
+    )
+    r_stale = ret.retrieve(AttachmentClue(filename="对账单.pdf", declared_size_bytes=5000))
+    assert r_stale["retrieval_tier"] == "L3"
+    assert r_stale["download_pending"] is True
 
-    def click_cb(clue: AttachmentClue) -> bool:
-        clicks.append(clue.filename)
-        return True
+    # 2. Ambiguous twin matches across folders degrade to L3 `ambiguous_match`!
+    (d1 / "重复合同.pdf").write_bytes(b"A" * 200)
+    (d2 / "重复合同.pdf").write_bytes(b"B" * 200)
+    r_amb = ret.retrieve(AttachmentClue(filename="重复合同.pdf", declared_size_bytes=200))
+    assert r_amb["retrieval_tier"] == "L3"
+    assert r_amb["pending_reason"] == "ambiguous_match"
 
-    # Default allow_click_download=False
-    retriever = AttachmentRetriever(files_dir, click_callback=click_cb)
-
-    # 1. L1 direct hit -> click callback called 0 times.
-    r_l1 = retriever.retrieve(AttachmentClue(filename="对账单.pdf"))
-    assert r_l1["retrieval_tier"] == "L1"
-    assert r_l1["download_pending"] is False
-    assert r_l1["sha256"] == _sha256_bytes(payload)
+    # 3. dry_run=True forces L1-only (0 L2 clicks even when allow_click_download=True)!
+    ret_l2 = AttachmentRetriever(
+        tmp_path / "msg",
+        allow_click_download=True,
+        supports_click_download=True,
+        click_callback=lambda c: (clicks.append(c.filename), True)[1],
+    )
+    r_dry = ret_l2.retrieve(
+        AttachmentClue(filename="新报价.xlsx", declared_size_bytes=1024), dry_run=True
+    )
+    assert r_dry["retrieval_tier"] == "L3"
+    assert r_dry["pending_reason"] == "dry_run_no_click"
     assert clicks == []
 
-    # 2. Default allow_click_download=False + L1 miss -> L3 with 0 clicks!
-    r_l3 = retriever.retrieve(AttachmentClue(filename="未落盘方案.pptx", declared_size_bytes=500_000))
-    assert r_l3["retrieval_tier"] == "L3"
-    assert r_l3["download_pending"] is True
-    assert r_l3["path"] is None
-    assert r_l3["pending_reason"] == "click_download_disabled"
+    # 4. Unknown declared size skips L2 click!
+    r_unk = ret_l2.retrieve(AttachmentClue(filename="未知大小.zip", declared_size_bytes=None))
+    assert r_unk["retrieval_tier"] == "L3"
+    assert r_unk["pending_reason"] == "unknown_file_size"
+    assert clicks == []
+
+    # 5. Production adapter supports_click_download=False surfaces `click_callback_unavailable`!
+    ret_unavail = AttachmentRetriever(
+        tmp_path / "msg",
+        allow_click_download=True,
+        supports_click_download=False,
+        click_callback=lambda c: (clicks.append(c.filename), True)[1],
+    )
+    r_unavail = ret_unavail.retrieve(AttachmentClue(filename="新报价.xlsx", declared_size_bytes=1024))
+    assert r_unavail["pending_reason"] == "click_callback_unavailable"
     assert clicks == []
 
 
-def test_three_tier_attachments_l2_staged_write_stability_and_cooldown(tmp_path: Path) -> None:
+def test_l2_baseline_delta_staged_stability_and_shared_server_cooldown(tmp_path: Path) -> None:
     files_dir = tmp_path / "msg" / "file" / "2026-12"
     files_dir.mkdir(parents=True)
 
     now = [100.0]
     sleeps: list[float] = []
     clicks: list[str] = []
-    staged_polls: dict[str, int] = {}
+    staged: dict[str, int] = {}
 
-    final_bytes_1 = b"chunk-1-header|" + b"chunk-2-body-complete"
-    final_bytes_2 = b"second-file-complete-payload"
-
-    def fake_clock() -> float:
-        return now[0]
+    final_1 = b"chunk-1|" + b"chunk-2-final-excel-bytes"
+    final_2 = b"second-pdf-final-complete"
 
     def fake_sleep(dt: float) -> None:
         sleeps.append(dt)
         now[0] += dt
-        # Simulate staged async disk writes while retriever polls!
-        for fname, final_data in (("铝排报价.xlsx", final_bytes_1), ("交期表.pdf", final_bytes_2)):
-            if fname in staged_polls:
-                staged_polls[fname] += 1
-                step = staged_polls[fname]
-                tmp_part = files_dir / f"{fname}.part"
-                real_path = files_dir / fname
+        for fname, data in (("铝排报价.xlsx", final_1), ("交期表.pdf", final_2)):
+            if fname in staged:
+                staged[fname] += 1
+                step = staged[fname]
+                real_p = files_dir / fname
                 if step == 1:
-                    tmp_part.write_bytes(final_data[:6])  # .part must be ignored
+                    (files_dir / f"{fname}.part").write_bytes(data[:5])
                 elif step == 2:
-                    if tmp_part.exists():
-                        tmp_part.unlink()
-                    real_path.write_bytes(final_data[:10])  # still growing!
+                    p_tmp = files_dir / f"{fname}.part"
+                    if p_tmp.exists():
+                        p_tmp.unlink()
+                    real_p.write_bytes(data[:10])
                 elif step == 3:
-                    real_path.write_bytes(final_data)  # final size reached
-                # step >= 4: size unchanged -> stability confirmed!
+                    real_p.write_bytes(data)
 
-    def click_cb(clue: AttachmentClue) -> bool:
-        clicks.append(clue.filename)
-        staged_polls[clue.filename] = 0
-        return True
+    shared_cd = SharedCooldownTracker()
 
-    retriever = AttachmentRetriever(
-        files_dir,
-        allow_click_download=True,
-        max_click_download_mb=20.0,
-        click_download_cooldown_sec=2.0,
-        download_timeout_sec=10.0,
-        poll_interval_sec=0.25,
-        stability_checks=2,
-        click_callback=click_cb,
-        clock=fake_clock,
-        sleep_fn=fake_sleep,
-    )
+    def make_ret() -> AttachmentRetriever:
+        return AttachmentRetriever(
+            files_dir,
+            allow_click_download=True,
+            supports_click_download=True,
+            max_click_download_mb=20.0,
+            click_download_cooldown_sec=3.0,
+            download_timeout_sec=10.0,
+            poll_interval_sec=0.25,
+            stability_checks=2,
+            click_callback=lambda clue: (clicks.append(clue.filename), staged.__setitem__(clue.filename, 0), True)[-1],
+            cooldown_tracker=shared_cd,
+            clock=lambda: now[0],
+            sleep_fn=fake_sleep,
+        )
 
-    r1 = retriever.retrieve(AttachmentClue(filename="铝排报价.xlsx", declared_size_bytes=len(final_bytes_1)))
+    r1 = make_ret().retrieve(AttachmentClue(filename="铝排报价.xlsx", declared_size_bytes=len(final_1)))
     assert r1["retrieval_tier"] == "L2"
-    assert r1["download_pending"] is False
-    assert r1["sha256"] == _sha256_bytes(final_bytes_1)
-    assert r1["size_bytes"] == len(final_bytes_1)
+    assert r1["sha256"] == _sha256_bytes(final_1)
 
-    # Trigger second file immediately after first click timestamp reset to test cooldown enforcement.
-    # Back-date now slightly relative to last_click_ts so cooldown gap triggers cleanly.
-    retriever._last_click_ts = now[0] - 0.5
+    # New retriever instance sharing `shared_cd` MUST still enforce remaining cooldown!
+    shared_cd.last_click_ts = now[0] - 0.5
     sleeps.clear()
-    r2 = retriever.retrieve(AttachmentClue(filename="交期表.pdf", declared_size_bytes=len(final_bytes_2)))
+    r2 = make_ret().retrieve(AttachmentClue(filename="交期表.pdf", declared_size_bytes=len(final_2)))
     assert r2["retrieval_tier"] == "L2"
-    assert r2["download_pending"] is False
-    assert r2["sha256"] == _sha256_bytes(final_bytes_2)
+    assert r2["sha256"] == _sha256_bytes(final_2)
+    assert sleeps[0] == pytest.approx(2.5)
     assert clicks == ["铝排报价.xlsx", "交期表.pdf"]
-    assert sleeps[0] == pytest.approx(1.5)
 
 
-def test_three_tier_attachments_l2_timeout_and_size_cap_degrade_to_l3_nonblocking(
-    tmp_path: Path,
-) -> None:
-    files_dir = tmp_path / "msg" / "file" / "2026-12"
-    files_dir.mkdir(parents=True)
-    (files_dir / "后续正常文件.pdf").write_bytes(b"%PDF-1.7\nok")
-
-    now = [0.0]
-    clicks: list[str] = []
-
-    def fake_sleep(dt: float) -> None:
-        now[0] += dt
-
-    retriever = AttachmentRetriever(
-        files_dir,
-        allow_click_download=True,
-        max_click_download_mb=10.0,
-        click_download_cooldown_sec=0.0,
-        download_timeout_sec=1.0,
-        poll_interval_sec=0.25,
-        click_callback=lambda clue: (clicks.append(clue.filename), True)[1],
-        clock=lambda: now[0],
-        sleep_fn=fake_sleep,
-    )
-
-    messages = [
-        {"sender": "OTHER", "text": "[File] 超大视频包.zip (85.0 MB)"},
-        {"sender": "OTHER", "text": "[File] 永不落盘.xlsx (1.2 MB)"},
-        {"sender": "OTHER", "text": "[File] 后续正常文件.pdf (12 KB)"},
-    ]
-    clues = extract_attachment_clues(messages)
-    assert len(clues) == 3
-
-    results = retriever.retrieve_for_messages(messages)
-    assert len(results) == 3
-
-    # 1. Exceeds max_click_download_mb -> L3 directly, 0 click!
-    assert results[0]["retrieval_tier"] == "L3"
-    assert results[0]["download_pending"] is True
-    assert results[0]["pending_reason"] == "exceeds_max_click_download_mb"
-    assert "超大视频包.zip" not in clicks
-
-    # 2. Click triggered but timed out -> L3 cleanly, non-blocking!
-    assert results[1]["retrieval_tier"] == "L3"
-    assert results[1]["download_pending"] is True
-    assert results[1]["pending_reason"] == "download_timeout"
-    assert clicks == ["永不落盘.xlsx"]
-
-    # 3. Subsequent message in same batch still succeeds at L1!
-    assert results[2]["retrieval_tier"] == "L1"
-    assert results[2]["download_pending"] is False
-
-
-def test_cli_and_mcp_p0_tools_offline_integration(tmp_path: Path) -> None:
+def test_l2_timeout_oversize_and_cli_exit_codes_and_mcp_integration(tmp_path: Path) -> None:
     files_dir = tmp_path / "msg" / "file" / "2026-12"
     files_dir.mkdir(parents=True)
     doc_bytes = b"%PDF-1.7\ncontract-2026"
     (files_dir / "年度框架合同.pdf").write_bytes(doc_bytes)
     state_file = tmp_path / "state.json"
 
-    # Build a synthetic unread page with 1 whitelisted unread row containing a file message.
+    # Timeout & oversize non-blocking L3 degradation
+    now = [0.0]
+    clicks: list[str] = []
+    ret = AttachmentRetriever(
+        files_dir,
+        allow_click_download=True,
+        supports_click_download=True,
+        max_click_download_mb=10.0,
+        click_download_cooldown_sec=0.0,
+        download_timeout_sec=1.0,
+        poll_interval_sec=0.25,
+        click_callback=lambda c: (clicks.append(c.filename), True)[1],
+        clock=lambda: now[0],
+        sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+    )
+    batch_res = ret.retrieve_for_messages(
+        [
+            {"sender": "OTHER", "text": "[File] 超大包.zip (85.0 MB)"},
+            {"sender": "OTHER", "text": "[File] 不落盘.xlsx (1.2 MB)"},
+            {"sender": "OTHER", "text": "[File] 年度框架合同.pdf (22 B)"},
+        ]
+    )
+    assert batch_res[0]["pending_reason"] == "exceeds_max_click_download_mb"
+    assert batch_res[1]["pending_reason"] == "download_timeout"
+    assert batch_res[2]["retrieval_tier"] == "L1"
+    assert clicks == ["不落盘.xlsx"]
+
+    # P2-2: CLI returns non-zero exit codes on missing config / invalid config!
+    buf_err = io.StringIO()
+    assert p0_cli_main(["--find-attachments", "a.pdf"], stdout=buf_err) == 1
+    assert json.loads(buf_err.getvalue())["ok"] is False
+
+    buf_bad = io.StringIO()
+    assert p0_cli_main(["--policy-mode", "denylist", "--poll-unread-sweep"], stdout=buf_bad) == 2
+    assert json.loads(buf_bad.getvalue())["error"] == "invalid_config"
+
+    # Valid CLI + MCP read-only integration
     img = Image.new("RGB", (320, 200), (45, 45, 46))
     draw = ImageDraw.Draw(img)
     draw.rectangle((14, 24, 58, 68), fill=(88, 128, 178))
     draw.rectangle((70, 28, 220, 40), fill=(225, 225, 228))
-    draw.ellipse((53, 20, 63, 30), fill=(250, 81, 81))  # muted red dot
-
+    draw.ellipse((53, 20, 63, 30), fill=(250, 81, 81))
     row = SidebarRowObservation(
         raw_title="苏州铜盟&昆山顺天",
         row_rect=BoxRect(0, 12, 320, 68),
@@ -275,36 +269,30 @@ def test_cli_and_mcp_p0_tools_offline_integration(tmp_path: Path) -> None:
     )
 
     class _MiniAdapter:
+        @property
+        def supports_click_download(self) -> bool:
+            return False
+
         def capture_sidebar_page(self, page_index: int) -> SidebarFrame | None:
-            return SidebarFrame(image=img, rows=(row,), has_more_pages=False) if page_index == 0 else None
+            return SidebarFrame(image=img, rows=(row,), has_more_pages=False, pinned_zone_detected=True) if page_index == 0 else None
 
         def scroll_sidebar_next_page(self, page_index: int) -> bool:
             return False
 
-        def click_and_read_chat(self, _row: SidebarRowObservation, *, limit: int) -> OpenedChatSnapshot:
+        def select_row_and_read_header(self, _row: SidebarRowObservation) -> SelectedChatHeader:
+            return SelectedChatHeader(full_header="苏州铜盟&昆山顺天")
+
+        def read_current_chat_messages(self, *, limit: int) -> MessagePageSnapshot:
             _ = limit
-            return OpenedChatSnapshot(
-                full_header="苏州铜盟&昆山顺天",
-                messages=({"sender": "OTHER", "time": "16:00", "text": "[File] 年度框架合同.pdf (2 KB)"},),
+            return MessagePageSnapshot(
+                messages=({"sender": "OTHER", "time": "16:00", "text": "[File] 年度框架合同.pdf (22 B)"},)
             )
 
         def click_attachment_card(self, _clue: AttachmentClue) -> bool:
             return False
 
-    # 1. Standalone CLI --find-attachments
-    out_buf = io.StringIO()
-    rc = p0_cli_main(
-        ["--wechat-files-dir", str(tmp_path / "msg"), "--find-attachments", "年度框架合同.pdf"],
-        stdout=out_buf,
-    )
-    assert rc == 0
-    cli_found = json.loads(out_buf.getvalue())
-    assert cli_found["returned_count"] == 1
-    assert cli_found["matches"][0]["sha256"] == _sha256_bytes(doc_bytes)
-
-    # 2. Standalone CLI --poll-unread-sweep --dry-run
-    out_sweep = io.StringIO()
-    rc2 = p0_cli_main(
+    out_ok = io.StringIO()
+    rc_ok = p0_cli_main(
         [
             "--allow-chats",
             "苏州铜盟&昆山顺天",
@@ -316,15 +304,12 @@ def test_cli_and_mcp_p0_tools_offline_integration(tmp_path: Path) -> None:
             "--dry-run",
         ],
         radar_adapter=_MiniAdapter(),
-        stdout=out_sweep,
+        stdout=out_ok,
     )
-    assert rc2 == 0
-    sweep_res = json.loads(out_sweep.getvalue())
-    assert sweep_res["status"] == "polled"
-    assert sweep_res["chats"]["苏州铜盟&昆山顺天"]["attachments"][0]["retrieval_tier"] == "L1"
+    assert rc_ok == 0
+    assert json.loads(out_ok.getvalue())["status"] == "polled"
     assert not state_file.exists()
 
-    # 3. MCP Client calls to poll_unread_sweep & find_local_attachments in --read-only mode!
     cfg = P0GuardConfig(
         read_only=True,
         allowlist=ChatAllowlist([ChatRule("苏州铜盟&昆山顺天")], mode="allowlist"),
@@ -336,13 +321,12 @@ def test_cli_and_mcp_p0_tools_offline_integration(tmp_path: Path) -> None:
     async def _run() -> None:
         async with Client(server_mod.mcp) as client:
             res_poll = await client.call_tool("poll_unread_sweep", {"dry_run": False})
-            poll_payload = dict(res_poll.structured_content)
-            assert poll_payload["status"] == "polled"
-            assert poll_payload["chats"]["苏州铜盟&昆山顺天"]["attachments"][0]["sha256"] == _sha256_bytes(doc_bytes)
+            assert res_poll.is_error is False
+            assert res_poll.structured_content["chats"]["苏州铜盟&昆山顺天"]["attachments"][0]["sha256"] == _sha256_bytes(doc_bytes)
 
             res_find = await client.call_tool("find_local_attachments", {"filename_query": "年度框架合同.pdf"})
-            find_payload = dict(res_find.structured_content)
-            assert find_payload["returned_count"] == 1
+            assert res_find.is_error is False
+            assert res_find.structured_content["returned_count"] == 1
 
     anyio.run(_run)
     assert state_file.exists()

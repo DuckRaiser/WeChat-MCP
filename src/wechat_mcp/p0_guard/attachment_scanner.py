@@ -1,7 +1,7 @@
 """
-[INPUT]: 依赖 Python 标准库 dataclasses、datetime、difflib、hashlib、os、pathlib、re、time、typing、unicodedata
-[OUTPUT]: 导出 DEFAULT_SUPPORTED_EXTENSIONS、AttachmentClue、parse_size_to_bytes、extract_attachment_clues、compute_file_sha256_verified、mtime_to_iso、iter_candidate_files、score_attachment_candidate、find_local_attachments
-[POS]: p0_guard 的纯本地只读附件扫描与模糊评分器，强制结构化文件卡线索、年月目录优先、访问预算/超时截断与双 stat 哈希校验
+[INPUT]: 依赖 Python 标准库 dataclasses、datetime、difflib、hashlib、os、pathlib、re、stat、time、typing、unicodedata
+[OUTPUT]: 导出 DEFAULT_SUPPORTED_EXTENSIONS、AttachmentClue、parse_size_to_bytes、extract_attachment_clues、open_file_safely_under_root、compute_file_sha256_verified、mtime_to_iso、iter_candidate_files、score_attachment_candidate、find_local_attachments
+[POS]: p0_guard 的纯本地只读附件扫描与评分器，采用 dir_fd + O_NOFOLLOW 安全打开、流式 scandir 预算消费、取消检查与年月优先排序
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
 from __future__ import annotations
@@ -13,6 +13,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import stat as stat_mod
 import time
 from typing import Any, Callable, Mapping, Sequence
 import unicodedata
@@ -54,6 +55,9 @@ _FILENAME_IN_TEXT_RE = re.compile(
 )
 _FILE_CARD_MARKER_RE = re.compile(r"^\s*[\[【(](?:file|文件)[\]】)]\s*", re.IGNORECASE)
 _YEAR_MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 
 
 def parse_size_to_bytes(raw: Any) -> int | None:
@@ -102,25 +106,72 @@ def _is_temp_or_hidden(path: Path) -> bool:
     return any(lowered.endswith(suf) for suf in _TEMP_SUFFIXES)
 
 
+def open_file_safely_under_root(root_dir: Path, file_path: Path) -> int | None:
+    """
+    Open `file_path` strictly inside `root_dir` via step-by-step `dir_fd` + `O_NOFOLLOW`
+    traversal so concurrent symlink swaps anywhere along the path cannot escape `root_dir`.
+    Returns an open regular-file descriptor or `None` if unsafe/missing.
+    """
+    try:
+        rel = file_path.relative_to(root_dir)
+    except ValueError:
+        return None
+    parts = rel.parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        return None
+
+    dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW
+    file_flags = os.O_RDONLY | _O_NOFOLLOW
+
+    cur_fd: int | None = None
+    try:
+        cur_fd = os.open(str(root_dir), os.O_RDONLY | _O_DIRECTORY)
+        for part in parts[:-1]:
+            nxt = os.open(part, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt
+        leaf_fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = None
+        st = os.fstat(leaf_fd)
+        if not stat_mod.S_ISREG(st.st_mode):
+            os.close(leaf_fd)
+            return None
+        return leaf_fd
+    except OSError:
+        if cur_fd is not None:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+        return None
+
+
 def compute_file_sha256_verified(
     path: Path,
     expected_stat: os.stat_result | None = None,
     *,
+    root_dir: Path | None = None,
     deadline: float | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> tuple[str, os.stat_result] | None:
     """
-    Compute streaming SHA-256 while verifying open-fd identity (`st_ino`, `st_size`,
-    `st_mtime_ns`) both before and after hashing and enforcing `deadline`.
-    Returns `(hex_digest, final_stat)` or `None` if file mutated or deadline expired.
+    Compute streaming SHA-256 via `dir_fd` + `O_NOFOLLOW` while verifying open-fd identity
+    (`st_ino`, `st_size`, `st_mtime_ns`) both before and after hashing within `deadline`.
     """
-    try:
-        fd = os.open(str(path), os.O_RDONLY)
-    except OSError:
+    if root_dir is not None:
+        fd = open_file_safely_under_root(root_dir, path)
+    else:
+        try:
+            fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW)
+        except OSError:
+            fd = None
+    if fd is None:
         return None
+
     try:
         st_before = os.fstat(fd)
-        if st_before.st_size <= 0:
+        if not stat_mod.S_ISREG(st_before.st_mode) or st_before.st_size <= 0:
             return None
         if expected_stat is not None and (
             st_before.st_ino != expected_stat.st_ino
@@ -174,11 +225,7 @@ def extract_attachment_clues(
     *,
     reference_epoch: float | None = None,
 ) -> list[AttachmentClue]:
-    """
-    Extract attachment clues ONLY from structured file-card messages (`filename`,
-    `media_type == "file"`, or explicit `[File]` / `[文件]` card prefixes).
-    Plain conversational text mentioning a filename is never treated as an attachment.
-    """
+    """Extract attachment clues ONLY from structured file-card messages."""
     clues: list[AttachmentClue] = []
     for idx, msg in enumerate(messages):
         explicit_filename = msg.get("filename")
@@ -205,7 +252,6 @@ def extract_attachment_clues(
             m = _FILENAME_IN_TEXT_RE.search(cleaned)
             if m is not None:
                 filename = m.group("name").strip()
-
         if not filename:
             continue
 
@@ -233,11 +279,12 @@ def iter_candidate_files(
     target_year_month: str | None = None,
     deadline: float | None = None,
     clock: Callable[[], float] = time.monotonic,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> tuple[list[tuple[Path, os.stat_result]], bool]:
     """
-    Bounded read-only directory scan prioritizing `target_year_month` (YYYY-MM) folders,
-    enforcing total visited-entry and wall-clock budgets, and skipping symlinks/temp/0-byte files.
-    Returns `(candidates, scan_truncated)`.
+    Streaming `os.scandir()` read-only scan (never materializes whole directories upfront),
+    prioritizing `target_year_month` folders while enforcing visited-entry, cancellation,
+    and wall-clock budgets. Returns `(candidates, scan_truncated)`.
     """
     root = Path(root_dir).expanduser().resolve(strict=False)
     if not root.exists() or not root.is_dir():
@@ -249,47 +296,49 @@ def iter_candidate_files(
     stack: list[Path] = [root]
 
     while stack:
+        if check_cancelled is not None:
+            check_cancelled()
         if deadline is not None and clock() >= deadline:
             truncated = True
             break
         cur = stack.pop()
+        subdirs: list[Path] = []
         try:
             with os.scandir(cur) as it:
-                entries = list(it)
+                for entry in it:
+                    visited += 1
+                    if visited > max_entries_visited or len(found) >= max_files:
+                        truncated = True
+                        break
+                    if (visited % 64) == 0:
+                        if check_cancelled is not None:
+                            check_cancelled()
+                        if deadline is not None and clock() >= deadline:
+                            truncated = True
+                            break
+                    entry_path = Path(entry.path)
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if not entry.name.startswith("."):
+                                subdirs.append(entry_path)
+                            continue
+                        if not entry.is_file(follow_symlinks=False) or _is_temp_or_hidden(entry_path):
+                            continue
+                        if allowed_extensions and entry_path.suffix.casefold() not in allowed_extensions:
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        if st.st_size > 0:
+                            found.append((entry_path, st))
+                    except OSError:
+                        continue
         except OSError:
             continue
-
-        subdirs: list[Path] = []
-        for entry in entries:
-            visited += 1
-            if visited > max_entries_visited or len(found) >= max_files:
-                truncated = True
-                break
-            if deadline is not None and (visited % 128 == 0) and clock() >= deadline:
-                truncated = True
-                break
-            entry_path = Path(entry.path)
-            try:
-                if entry.is_symlink():
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    if not entry.name.startswith("."):
-                        subdirs.append(entry_path)
-                    continue
-                if not entry.is_file(follow_symlinks=False) or _is_temp_or_hidden(entry_path):
-                    continue
-                if allowed_extensions and entry_path.suffix.casefold() not in allowed_extensions:
-                    continue
-                st = entry.stat(follow_symlinks=False)
-                if st.st_size > 0:
-                    found.append((entry_path, st))
-            except OSError:
-                continue
 
         if truncated:
             break
 
-        # Sort subdirectories so target YYYY-MM (and newest YYYY-MM) are popped FIRST (LIFO stack).
         def _dir_priority(p: Path) -> tuple[int, str]:
             name = p.name
             if target_year_month and name == target_year_month:
@@ -323,7 +372,6 @@ def score_attachment_candidate(
         if abs(st.st_mtime - clue.reference_epoch) > time_window_sec:
             return (0.0, "outside_time_window")
 
-    # Reject stale same-named files whose size strongly contradicts declared card size!
     if clue.declared_size_bytes and clue.declared_size_bytes > 0:
         rel_diff = abs(st.st_size - clue.declared_size_bytes) / float(clue.declared_size_bytes)
         if rel_diff > 0.25:
@@ -380,11 +428,12 @@ def find_local_attachments(
     extension: str | None = None,
     declared_size_bytes: int | None = None,
     reference_epoch: float | None = None,
-    time_window_sec: float | None = None,
+    time_window_sec: float | None = 1800.0,
     min_confidence: float = 0.65,
     limit: int = 20,
     max_entries_visited: int = 20000,
-    scan_timeout_sec: float | None = None,
+    scan_timeout_sec: float | None = 10.0,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Pure local read-only scanner for WeChat 4.x plaintext files under `files_dir`."""
     root = Path(files_dir).expanduser().resolve(strict=False)
@@ -404,9 +453,9 @@ def find_local_attachments(
         if reference_epoch is not None
         else (time.time() if time_window_sec is not None else None)
     )
-    target_ym = (
-        datetime.fromtimestamp(eff_ref_epoch or time.time(), tz=timezone.utc).strftime("%Y-%m")
-    )
+    target_ym = datetime.fromtimestamp(
+        eff_ref_epoch or time.time(), tz=timezone.utc
+    ).strftime("%Y-%m")
     deadline = (time.monotonic() + scan_timeout_sec) if scan_timeout_sec else None
 
     if extension and extension.strip():
@@ -421,6 +470,7 @@ def find_local_attachments(
         max_entries_visited=max_entries_visited,
         target_year_month=target_ym,
         deadline=deadline,
+        check_cancelled=check_cancelled,
     )
     results: list[dict[str, Any]] = []
 
@@ -439,7 +489,9 @@ def find_local_attachments(
         ]
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
         for conf, _, reason, path, st in scored[: max(1, limit)]:
-            hashed = compute_file_sha256_verified(path, st, deadline=deadline)
+            hashed = compute_file_sha256_verified(
+                path, st, root_dir=root, deadline=deadline
+            )
             if hashed is None:
                 continue
             digest, final_st = hashed
@@ -466,7 +518,9 @@ def find_local_attachments(
         ]
         filtered.sort(key=lambda item: item[1].st_mtime, reverse=True)
         for path, st in filtered[: max(1, limit)]:
-            hashed = compute_file_sha256_verified(path, st, deadline=deadline)
+            hashed = compute_file_sha256_verified(
+                path, st, root_dir=root, deadline=deadline
+            )
             if hashed is None:
                 continue
             digest, final_st = hashed

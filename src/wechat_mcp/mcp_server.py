@@ -58,6 +58,7 @@ from .p0_guard.cli import (
     configure_mcp_server_from_env,
     maybe_run_p0_cli_command,
 )
+from .p0_guard.gui_lock import get_shared_gui_lock_object, register_gui_lock_context
 from .publish_moment_utils import publish_moment as _publish_moment
 from .read_chat_link_utils import (
     ChatLinkError,
@@ -322,7 +323,7 @@ class _FairReentrantLock:
 
 # mcp 2.x dispatches sync tools onto AnyIO worker threads; serialize physical
 # WeChat window/clipboard interactions across concurrent tool invocations in strict FIFO order.
-_WECHAT_GUI_LOCK = _FairReentrantLock()
+_WECHAT_GUI_LOCK = get_shared_gui_lock_object(_FairReentrantLock)
 
 _READ_ONLY_ANNOTATIONS = ToolAnnotations(
     read_only_hint=True,
@@ -2073,7 +2074,8 @@ def publish_moment(
             )
 
 
-configure_mcp_server_from_env(mcp)
+register_gui_lock_context(_run_serialized)
+configure_mcp_server_from_env(mcp, gui_lock_factory=_run_serialized)
 
 
 def main() -> None:
@@ -2109,7 +2111,7 @@ def main() -> None:
     p0_rc = maybe_run_p0_cli_command(args)
     if p0_rc is not None:
         raise SystemExit(p0_rc)
-    configure_mcp_server_from_args(mcp, args)
+    configure_mcp_server_from_args(mcp, args, gui_lock_factory=_run_serialized)
 
     if args.mcp_debug:
         logging.getLogger().setLevel(logging.DEBUG)

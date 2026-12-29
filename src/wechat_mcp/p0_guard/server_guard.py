@@ -1,38 +1,45 @@
 """
-[INPUT]: 依赖 Python 标准库 json、typing；依赖 mcp.types 的 CallToolResult、TextContent、ToolAnnotations；依赖 attachments.py、config.py、cursor_store.py、pinned_radar.py、title_cache.py
+[INPUT]: 依赖 Python 标准库 contextlib、json、time、typing；依赖 mcp.types 的 CallToolResult、TextContent、ToolAnnotations；依赖 allowlist.py、attachments.py、config.py、gui_lock.py、pinned_radar.py、title_cache.py
 [OUTPUT]: 导出 STRICT_READ_ONLY_BASE_TOOLS、COMPAT_READ_ONLY_EXTRA_TOOLS、READ_ONLY_TOOL_ALLOWLIST、PER_CHAT_GUARDED_PARAMS、effective_readonly_tools、apply_p0_guard、reset_p0_guard
-[POS]: p0_guard 的 MCPServer 双重防线挂载层，执行严格/兼容只读画像裁剪、服务端锁死路径与限额防提权、GUI 串行锁与共享冷却挂载及错误回包清洗
+[POS]: p0_guard 的 MCPServer 双重防线挂载层，执行 strict/compat 画像裁剪、compat 零 Cmd+F 读前鉴权、唯一 GUI 锁 fail-closed 串行、客户端防提权与会话绑定本地文件扫描
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
-from typing import Any, Callable, ContextManager
+import time
+from typing import Any, Callable, ContextManager, Iterator
 
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 from .attachments import AttachmentRetriever, SharedCooldownTracker, find_local_attachments
+from .compat_executor import (
+    execute_compat_visible_chat_tool as _execute_compat_visible_chat_tool,
+    validate_client_tightening as _validate_client_tightening,
+)
 from .config import P0GuardConfig
-from .cursor_store import MessageCursorStore
+from .gui_lock import (
+    GuiLockUnavailableError,
+    get_gui_lock_context_factory,
+    process_gui_mutex,
+    register_gui_lock_context,
+)
 from .pinned_radar import (
     PinnedWhitelistRadar,
     ProductionWeChatRadarAdapter,
     SidebarSweepAdapter,
 )
-from .title_cache import CorruptStateError, TitleMappingCache
+from .title_cache import CorruptStateError
 
-# Strict default-deny patrol toolset (zero Cmd+F, zero Save As, zero web browser, zero Moments).
 STRICT_READ_ONLY_BASE_TOOLS: frozenset[str] = frozenset(
     {"list_recent_chats", "poll_unread_sweep", "poll_pinned_whitelist"}
 )
-# Opt-in compat read-only profile adds ONLY bounded read tools (with forced zero-side-effect args).
 COMPAT_READ_ONLY_EXTRA_TOOLS: frozenset[str] = frozenset(
     {"fetch_messages_by_chat", "get_chat_info"}
 )
-# Backward-compatible symbol naming the strict base toolset.
 READ_ONLY_TOOL_ALLOWLIST: frozenset[str] = STRICT_READ_ONLY_BASE_TOOLS
 
-# Per-chat / per-contact arguments validated BEFORE any upstream GUI function runs.
 PER_CHAT_GUARDED_PARAMS: dict[str, tuple[str, ...]] = {
     "fetch_messages_by_chat": ("chat_name",),
     "search_chat_messages": ("chat_name",),
@@ -41,6 +48,7 @@ PER_CHAT_GUARDED_PARAMS: dict[str, tuple[str, ...]] = {
     "download_chat_media": ("chat_name",),
     "read_chat_link": ("chat_name",),
     "read_moments": ("chat_name",),
+    "find_local_attachments": ("chat_name",),
     "reply_to_messages_by_chat": ("chat_name",),
     "forward_message_by_chat": ("from_chat_name", "to_chat_name"),
     "edit_contact_info": ("chat_name",),
@@ -48,7 +56,6 @@ PER_CHAT_GUARDED_PARAMS: dict[str, tuple[str, ...]] = {
     "interact_moment": ("chat_name",),
 }
 
-# Clicking unread chats can clear unread badges and advance cursor -> idempotent_hint=False (P1-3).
 _RADAR_TOOL_ANNOTATIONS = ToolAnnotations(
     read_only_hint=True,
     destructive_hint=False,
@@ -62,6 +69,7 @@ _FILES_TOOL_ANNOTATIONS = ToolAnnotations(
     open_world_hint=False,
 )
 _BASELINE_ATTR = "_p0_guard_baseline"
+_MAX_ATTACHMENT_TIME_WINDOW_SEC = 86400.0
 
 
 def effective_readonly_tools(config: P0GuardConfig) -> frozenset[str]:
@@ -117,67 +125,26 @@ def _replace_result_payload(
     )
 
 
-def _default_gui_lock_and_cancel() -> tuple[
-    Callable[[], ContextManager[Any]] | None, Callable[[], None] | None
-]:
+def _resolve_check_cancelled() -> Callable[[], None]:
     try:
-        from .. import mcp_server as _ms
         from ..operation_monitor import check_cancelled as _chk
 
-        return (_ms._run_serialized, _chk)
+        return _chk
     except Exception:  # noqa: BLE001
-        return (None, None)
+        return lambda: None
 
 
-def _validate_client_tightening(
-    config: P0GuardConfig,
-    *,
-    max_scroll_pages: int | None = None,
-    stop_after_clean_rows: int | None = None,
-    max_chats_per_poll: int | None = None,
-    allow_click_download: bool | None = None,
-    max_click_download_mb: float | None = None,
-    click_download_cooldown_sec: float | None = None,
-    download_timeout_sec: float | None = None,
-) -> dict[str, Any] | None:
-    """Reject any client attempt to widen server-configured limits or enable disabled L2."""
-    violations: list[str] = []
-    if max_scroll_pages is not None and int(max_scroll_pages) > config.max_scroll_pages:
-        violations.append(f"max_scroll_pages={max_scroll_pages} exceeds cap {config.max_scroll_pages}")
-    if stop_after_clean_rows is not None and int(stop_after_clean_rows) > config.stop_after_clean_rows:
-        violations.append(
-            f"stop_after_clean_rows={stop_after_clean_rows} exceeds cap {config.stop_after_clean_rows}"
-        )
-    if max_chats_per_poll is not None and int(max_chats_per_poll) > config.max_chats_per_poll:
-        violations.append(
-            f"max_chats_per_poll={max_chats_per_poll} exceeds cap {config.max_chats_per_poll}"
-        )
-    if allow_click_download is True and not config.allow_click_download:
-        violations.append("allow_click_download=True denied because server disabled L2 click download")
-    if max_click_download_mb is not None and float(max_click_download_mb) > config.max_click_download_mb:
-        violations.append(
-            f"max_click_download_mb={max_click_download_mb} exceeds cap {config.max_click_download_mb}"
-        )
-    if (
-        click_download_cooldown_sec is not None
-        and float(click_download_cooldown_sec) < config.click_download_cooldown_sec
-    ):
-        violations.append(
-            f"click_download_cooldown_sec={click_download_cooldown_sec} below server floor {config.click_download_cooldown_sec}"
-        )
-    if download_timeout_sec is not None and float(download_timeout_sec) > config.download_timeout_sec:
-        violations.append(
-            f"download_timeout_sec={download_timeout_sec} exceeds cap {config.download_timeout_sec}"
-        )
-    if not violations:
-        return None
-    return {
-        "ok": False,
-        "error": "privilege_escalation_denied",
-        "error_code": "privilege_escalation_denied",
-        "violations": violations,
-        "message": "; ".join(violations),
-    }
+def _make_combined_gui_lock(
+    gui_lock_factory: Callable[[], ContextManager[Any]],
+    state_file: Any,
+) -> Callable[[], ContextManager[Any]]:
+    @contextmanager
+    def _combined() -> Iterator[None]:
+        with process_gui_mutex(state_file):
+            with gui_lock_factory():
+                yield
+
+    return _combined
 
 
 def _snapshot_baseline(mcp_server: Any) -> dict[str, Any]:
@@ -209,10 +176,12 @@ def _register_p0_tools(
     config: P0GuardConfig,
     radar_adapter: SidebarSweepAdapter | None,
     *,
-    gui_lock_factory: Callable[[], ContextManager[Any]] | None,
-    check_cancelled_fn: Callable[[], None] | None,
+    gui_lock_factory: Callable[[], ContextManager[Any]],
+    check_cancelled_fn: Callable[[], None],
     shared_cooldown: SharedCooldownTracker,
 ) -> None:
+    combined_lock = _make_combined_gui_lock(gui_lock_factory, config.state_file)
+
     def _make_radar(
         *,
         allow_click_download: bool | None = None,
@@ -246,23 +215,21 @@ def _register_p0_tools(
                 if download_timeout_sec is None
                 else min(float(download_timeout_sec), config.download_timeout_sec)
             ),
+            time_window_sec=config.attachment_time_window_sec,
             click_callback=eff_adapter.click_attachment_card,
             cooldown_tracker=shared_cooldown,
             check_cancelled_fn=check_cancelled_fn,
         )
+        # P1-5: Pass file paths (NOT preloaded stores) so state loads strictly INSIDE the GUI lock!
         return PinnedWhitelistRadar(
             config.allowlist,
             eff_adapter,
-            cursor_store=MessageCursorStore(config.state_file),
-            title_cache=(
-                TitleMappingCache(config.title_cache_file)
-                if config.title_cache_file is not None
-                else None
-            ),
+            state_file=config.state_file,
+            title_cache_file=config.title_cache_file,
             attachment_retriever=retriever,
             min_action_delay_sec=config.min_action_delay_sec,
             max_action_delay_sec=config.max_action_delay_sec,
-            gui_lock_factory=gui_lock_factory,
+            gui_lock_factory=combined_lock,
             check_cancelled_fn=check_cancelled_fn,
         )
 
@@ -270,7 +237,7 @@ def _register_p0_tools(
         max_scroll_pages: int | None = None,
         stop_after_clean_rows: int | None = None,
         max_chats_per_poll: int | None = None,
-        message_limit: int = 50,
+        message_limit: int | None = None,
         dry_run: bool = False,
         allow_click_download: bool | None = None,
         max_click_download_mb: float | None = None,
@@ -283,13 +250,14 @@ def _register_p0_tools(
                 "ok": False,
                 "error": "policy_not_configured",
                 "error_code": "policy_not_configured",
-                "message": "Configure allowlist or denylist at server startup before calling poll_unread_sweep.",
+                "detail": "Configure allowlist or denylist at server startup.",
             }
         esc = _validate_client_tightening(
             config,
             max_scroll_pages=max_scroll_pages,
             stop_after_clean_rows=stop_after_clean_rows,
             max_chats_per_poll=max_chats_per_poll,
+            message_limit=message_limit,
             allow_click_download=allow_click_download,
             max_click_download_mb=max_click_download_mb,
             click_download_cooldown_sec=click_download_cooldown_sec,
@@ -318,7 +286,9 @@ def _register_p0_tools(
                     if max_chats_per_poll is None
                     else int(max_chats_per_poll)
                 ),
-                message_limit=int(message_limit),
+                message_limit=(
+                    config.max_messages_per_chat if message_limit is None else int(message_limit)
+                ),
                 dry_run=bool(dry_run),
             )
         except CorruptStateError as exc:
@@ -326,28 +296,31 @@ def _register_p0_tools(
                 "ok": False,
                 "error": "corrupt_state",
                 "error_code": "corrupt_state",
-                "message": str(exc),
+                "detail": str(exc),
                 "quarantine_path": str(exc.quarantine_path) if exc.quarantine_path else None,
             }
 
     def poll_pinned_whitelist(
-        message_limit: int = 50,
+        max_chats_per_poll: int | None = None,
+        message_limit: int | None = None,
         dry_run: bool = False,
         allow_click_download: bool | None = None,
         max_click_download_mb: float | None = None,
         click_download_cooldown_sec: float | None = None,
         download_timeout_sec: float | None = None,
     ) -> dict[str, Any]:
-        """Read-only pinned-region unread poll (server-locked paths & caps; zero Cmd+F)."""
+        """Read-only pinned-region unread poll obeying server caps (zero Cmd+F)."""
         if config.allowlist is None:
             return {
                 "ok": False,
                 "error": "policy_not_configured",
                 "error_code": "policy_not_configured",
-                "message": "Configure allowlist at server startup before calling poll_pinned_whitelist.",
+                "detail": "Configure allowlist at server startup.",
             }
         esc = _validate_client_tightening(
             config,
+            max_chats_per_poll=max_chats_per_poll,
+            message_limit=message_limit,
             allow_click_download=allow_click_download,
             max_click_download_mb=max_click_download_mb,
             click_download_cooldown_sec=click_download_cooldown_sec,
@@ -362,39 +335,69 @@ def _register_p0_tools(
                 click_download_cooldown_sec=click_download_cooldown_sec,
                 download_timeout_sec=download_timeout_sec,
             )
-            return radar.poll_pinned_whitelist(message_limit=int(message_limit), dry_run=bool(dry_run))
+            return radar.poll_pinned_whitelist(
+                max_chats_per_poll=(
+                    config.max_chats_per_poll
+                    if max_chats_per_poll is None
+                    else int(max_chats_per_poll)
+                ),
+                message_limit=(
+                    config.max_messages_per_chat if message_limit is None else int(message_limit)
+                ),
+                dry_run=bool(dry_run),
+            )
         except CorruptStateError as exc:
             return {
                 "ok": False,
                 "error": "corrupt_state",
                 "error_code": "corrupt_state",
-                "message": str(exc),
+                "detail": str(exc),
                 "quarantine_path": str(exc.quarantine_path) if exc.quarantine_path else None,
             }
 
     orig_add_tool(poll_unread_sweep, name="poll_unread_sweep", annotations=_RADAR_TOOL_ANNOTATIONS)
     orig_add_tool(poll_pinned_whitelist, name="poll_pinned_whitelist", annotations=_RADAR_TOOL_ANNOTATIONS)
 
-    # P0-6: ONLY register find_local_attachments when server startup configured --wechat-files-dir!
     if config.wechat_files_dir is not None:
         locked_files_dir = config.wechat_files_dir
 
         def find_local_attachments_tool(
+            chat_name: str | None = None,
             filename_query: str | None = None,
             extension: str | None = None,
             time_window_sec: float | None = None,
             min_confidence: float = 0.65,
             limit: int = 20,
         ) -> dict[str, Any]:
-            """Read-only scan inside server-configured plaintext WeChat files directory."""
-            return find_local_attachments(
+            """
+            Read-only scan inside server-configured plaintext WeChat files directory.
+            Requires an authorized `chat_name` whenever chat policy is active (P0-6) and
+            enforces a bounded `time_window_sec`.
+            """
+            eff_window = (
+                config.attachment_time_window_sec
+                if time_window_sec is None
+                else float(time_window_sec)
+            )
+            if eff_window <= 0 or eff_window > _MAX_ATTACHMENT_TIME_WINDOW_SEC:
+                return {
+                    "ok": False,
+                    "error": "privilege_escalation_denied",
+                    "error_code": "privilege_escalation_denied",
+                    "detail": f"time_window_sec must be in (0, {_MAX_ATTACHMENT_TIME_WINDOW_SEC}]",
+                }
+            res = find_local_attachments(
                 locked_files_dir,
                 filename_query=filename_query,
                 extension=extension,
-                time_window_sec=time_window_sec,
+                time_window_sec=eff_window,
                 min_confidence=min_confidence,
                 limit=min(max(1, int(limit)), 100),
+                check_cancelled=check_cancelled_fn,
             )
+            if chat_name:
+                res["chat_name"] = chat_name
+            return res
 
         orig_add_tool(
             find_local_attachments_tool,
@@ -410,16 +413,22 @@ def apply_p0_guard(
     radar_adapter: SidebarSweepAdapter | None = None,
     gui_lock_factory: Callable[[], ContextManager[Any]] | None = None,
     check_cancelled_fn: Callable[[], None] | None = None,
+    deferred_config_error: str | None = None,
 ) -> None:
-    """Mount physical read-only filtering, policy gating, GUI lock, and P0 tools onto `mcp_server`."""
+    """Mount physical read-only filtering, policy gating, singleton GUI lock, and P0 tools."""
     baseline = _snapshot_baseline(mcp_server)
     reset_p0_guard(mcp_server)
-    if not config.is_active:
+    if not config.is_active and deferred_config_error is None:
         return
 
-    default_lock, default_cancel = _default_gui_lock_and_cancel()
-    eff_lock = gui_lock_factory if gui_lock_factory is not None else default_lock
-    eff_cancel = check_cancelled_fn if check_cancelled_fn is not None else default_cancel
+    if gui_lock_factory is not None:
+        register_gui_lock_context(gui_lock_factory)
+        eff_lock = gui_lock_factory
+    else:
+        # P0-8: Fail-closed — NEVER degrade to a no-op lock!
+        eff_lock = get_gui_lock_context_factory()
+
+    eff_cancel = check_cancelled_fn if check_cancelled_fn is not None else _resolve_check_cancelled()
     shared_cooldown = SharedCooldownTracker()
 
     tm = mcp_server._tool_manager
@@ -436,7 +445,6 @@ def apply_p0_guard(
 
     allowed_readonly = effective_readonly_tools(config)
 
-    # Defense 1: Physically remove disallowed tools and block late add_tool.
     if config.read_only:
         for tool_name in list(tm._tools.keys()):
             if tool_name not in allowed_readonly:
@@ -452,7 +460,6 @@ def apply_p0_guard(
 
         tm.add_tool = guarded_add_tool
 
-    # Defense 2: Intercept every call_tool dispatch BEFORE entering any tool implementation.
     async def guarded_call_tool(
         name: str,
         arguments: dict[str, Any],
@@ -467,9 +474,20 @@ def apply_p0_guard(
                     "ok": False,
                     "error": "read_only_violation",
                     "error_code": "read_only_violation",
-                    "read_only_profile": config.read_only_profile,
-                    "tool": name,
-                    "message": f"Tool {name!r} is physically blocked in --read-only ({config.read_only_profile}) mode.",
+                    "detail": f"Tool {name!r} is physically blocked in --read-only ({config.read_only_profile}) mode.",
+                },
+                convert_result=convert_result,
+                is_error=True,
+            )
+
+        # P1-7: Fail-closed at call time if direct import had incomplete env policy (never reached main()).
+        if deferred_config_error is not None:
+            return _to_tool_result(
+                {
+                    "ok": False,
+                    "error": "invalid_config",
+                    "error_code": "invalid_config",
+                    "detail": deferred_config_error,
                 },
                 convert_result=convert_result,
                 is_error=True,
@@ -494,37 +512,51 @@ def apply_p0_guard(
                                 "reason": decision.reason,
                                 "tool": name,
                                 "param": param_name,
-                                "chat_name": target_chat,
-                                "message": (
-                                    f"Chat {target_chat!r} blocked by {decision.policy_mode} "
-                                    f"policy ({decision.reason}) before accessing WeChat GUI."
-                                ),
+                                "detail": f"Chat blocked by {decision.policy_mode} policy ({decision.reason}).",
                             },
                             convert_result=convert_result,
                             is_error=True,
                         )
 
-        # P0-4 compat profile: force zero side-effect flags on fetch_messages_by_chat.
-        if config.read_only and name == "fetch_messages_by_chat":
-            args["expand_forwarded"] = False
-            args["transcribe_voice"] = False
+        # P0-4 & P0-5: Compat mode intercepts fetch_messages_by_chat / get_chat_info inside the
+        # singleton GUI lock with ZERO Cmd+F fallback and fresh Header auth BEFORE reading body!
+        if config.read_only and config.read_only_profile == "compat" and name in COMPAT_READ_ONLY_EXTRA_TOOLS:
+            payload, is_err = _execute_compat_visible_chat_tool(
+                name,
+                args,
+                config=config,
+                gui_lock_factory=_make_combined_gui_lock(eff_lock, config.state_file),
+                check_cancelled=eff_cancel,
+            )
+            return _to_tool_result(payload, convert_result=convert_result, is_error=is_err)
 
         raw_result = await orig_call_tool(name, args, context, convert_result=convert_result)
         payload = _extract_dict_payload(raw_result)
         if payload is None:
+            if policy is not None and (name in PER_CHAT_GUARDED_PARAMS or name == "list_recent_chats"):
+                return _to_tool_result(
+                    {
+                        "ok": False,
+                        "error": "chat_not_allowed",
+                        "error_code": "chat_not_allowed",
+                        "policy_mode": policy.mode,
+                        "reason": "unverified_tool_response",
+                    },
+                    convert_result=convert_result,
+                    is_error=True,
+                )
             return raw_result
 
-        # P0-5 post-navigation identity verification & error candidate sanitization.
         if policy is not None:
             if name == "list_recent_chats":
                 filtered = policy.filter_recent_chats_payload(payload)
                 return _replace_result_payload(
                     raw_result, filtered, convert_result=convert_result, is_error=(not filtered.get("ok", True))
                 )
-            if name in PER_CHAT_GUARDED_PARAMS:
+            if name in PER_CHAT_GUARDED_PARAMS and name != "find_local_attachments":
                 if payload.get("ok"):
                     actual_chat = payload.get("chat_name")
-                    if isinstance(actual_chat, str) and not policy.evaluate_header(actual_chat).allowed:
+                    if not isinstance(actual_chat, str) or not policy.evaluate_header(actual_chat).allowed:
                         return _to_tool_result(
                             {
                                 "ok": False,
@@ -532,8 +564,6 @@ def apply_p0_guard(
                                 "error_code": "chat_not_allowed",
                                 "policy_mode": policy.mode,
                                 "reason": "post_navigation_header_mismatch",
-                                "tool": name,
-                                "message": "Opened chat failed post-navigation policy verification.",
                             },
                             convert_result=convert_result,
                             is_error=True,
@@ -544,7 +574,6 @@ def apply_p0_guard(
                         raw_result, sanitized, convert_result=convert_result, is_error=True
                     )
 
-        # P2-2: Surface protocol is_error=True whenever a P0 tool returns ok=False.
         if payload.get("ok") is False:
             return _replace_result_payload(
                 raw_result, payload, convert_result=convert_result, is_error=True
@@ -552,3 +581,4 @@ def apply_p0_guard(
         return raw_result
 
     tm.call_tool = guarded_call_tool
+    tm._p0_gui_lock_factory = eff_lock  # exposed for introspection & lock-identity tests

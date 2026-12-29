@@ -1,180 +1,66 @@
 """
-[INPUT]: 依赖 Python 标准库 argparse、json、sys、typing；依赖 attachments.py、config.py、cursor_store.py、pinned_radar.py、server_guard.py、title_cache.py
+[INPUT]: 依赖 Python 标准库 argparse、json、os、sys、typing；依赖 attachments.py、config.py、gui_lock.py、pinned_radar.py、server_guard.py、title_cache.py
 [OUTPUT]: 导出 add_p0_cli_arguments、config_from_cli_args、configure_mcp_server_from_args、configure_mcp_server_from_env、maybe_run_p0_cli_command、main
-[POS]: p0_guard 的命令行入口、环境变量自动挂载工厂与独立 CLI 巡检模式（错误路径严格返回非 0 退出码）
+[POS]: p0_guard 的命令行入口、延迟校验环境变量自动挂载工厂与跨进程 GUI 互斥锁保护的一次性 CLI 入口
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, ContextManager, Mapping, Sequence
 
 from .attachments import AttachmentRetriever, find_local_attachments
-from .config import P0GuardConfig, build_p0_config
-from .cursor_store import MessageCursorStore
+from .config import (
+    ENV_READ_ONLY,
+    ENV_READ_ONLY_PROFILE,
+    P0GuardConfig,
+    build_p0_config,
+    parse_bool_flag,
+)
+from .gui_lock import process_gui_mutex
 from .pinned_radar import (
     PinnedWhitelistRadar,
     ProductionWeChatRadarAdapter,
     SidebarSweepAdapter,
 )
 from .server_guard import apply_p0_guard
-from .title_cache import CorruptStateError, TitleMappingCache
+from .title_cache import CorruptStateError
 
 
 def add_p0_cli_arguments(parser: argparse.ArgumentParser) -> None:
     """Attach P0 read-only guard, chat policy, radar sweep, and local attachment flags."""
     group = parser.add_argument_group("P0 Read-Only Guard & Unread Radar")
-    group.add_argument(
-        "--read-only",
-        action="store_true",
-        default=None,
-        help="Physically disable write and high-side-effect tools (default-deny)",
-    )
-    group.add_argument(
-        "--read-only-profile",
-        choices=["strict", "compat"],
-        default=None,
-        help="Read-only tool surface: strict (default patrol-only) or compat (adds bounded fetch/info)",
-    )
-    group.add_argument(
-        "--enable-p0-tools",
-        action="store_true",
-        default=None,
-        help="Register P0 read-only radar and local attachment MCP tools",
-    )
-    group.add_argument(
-        "--policy-mode",
-        choices=["allowlist", "denylist"],
-        default=None,
-        help="Chat access policy mode: allowlist (default) or denylist",
-    )
-    group.add_argument(
-        "--allow-chats",
-        action="append",
-        default=None,
-        help="Comma-separated or repeated allowed chat names (or JSON list)",
-    )
-    group.add_argument(
-        "--allow-chats-file",
-        default=None,
-        help="Path to JSON/YAML chat allowlist (or dual-mode policy) config file",
-    )
-    group.add_argument(
-        "--deny-chats",
-        action="append",
-        default=None,
-        help="Comma-separated or repeated excluded chat names for denylist mode",
-    )
-    group.add_argument(
-        "--deny-chats-file",
-        default=None,
-        help="Path to JSON/YAML chat denylist config file",
-    )
-    group.add_argument(
-        "--allow-empty-denylist",
-        action="store_true",
-        default=None,
-        help="Explicitly permit an empty denylist (otherwise rejected to prevent silent config drop)",
-    )
-    group.add_argument(
-        "--state-file",
-        default=None,
-        help="Path to atomic JSON cursor & embedded title cache state file",
-    )
-    group.add_argument(
-        "--title-cache-file",
-        default=None,
-        help="Optional separate JSON file for truncated-name <-> full Header cache",
-    )
-    group.add_argument(
-        "--wechat-files-dir",
-        default=None,
-        help="Path to local WeChat 4.x plaintext files root (e.g. msg/file/)",
-    )
-    group.add_argument(
-        "--allow-click-download",
-        action="store_true",
-        default=None,
-        help="Opt-in L2 single-left-click auto-download + disk watch (default OFF)",
-    )
-    group.add_argument(
-        "--max-click-download-mb",
-        type=float,
-        default=None,
-        help="L2 file size safety cap in MB (default: 50.0)",
-    )
-    group.add_argument(
-        "--click-download-cooldown-sec",
-        type=float,
-        default=None,
-        help="Cooldown seconds between L2 single-click downloads (default: 2.0)",
-    )
-    group.add_argument(
-        "--download-timeout-sec",
-        type=float,
-        default=None,
-        help="L2 disk-watch timeout in seconds before L3 fallback (default: 15.0)",
-    )
-    group.add_argument(
-        "--max-scroll-pages",
-        type=int,
-        default=None,
-        help="Top-Active Unread Sweep max sidebar pages (default: 3)",
-    )
-    group.add_argument(
-        "--stop-after-clean-rows",
-        type=int,
-        default=None,
-        help="Early stop after N consecutive non-unread non-pinned rows (default: 4)",
-    )
-    group.add_argument(
-        "--max-chats-per-poll",
-        type=int,
-        default=None,
-        help="Max chat switches per poll cycle (default: 10)",
-    )
-    group.add_argument(
-        "--min-action-delay-sec",
-        type=float,
-        default=None,
-        help="Minimum humanized delay between chat switches/scrolls (default: 0.0)",
-    )
-    group.add_argument(
-        "--max-action-delay-sec",
-        type=float,
-        default=None,
-        help="Maximum humanized delay between chat switches/scrolls (default: 0.0)",
-    )
-    group.add_argument(
-        "--poll-unread-sweep",
-        action="store_true",
-        help="Run a one-shot Top-Active Unread Sweep and print JSON to stdout",
-    )
-    group.add_argument(
-        "--poll-pinned",
-        action="store_true",
-        help="Run a one-shot pinned-only whitelist poll and print JSON to stdout",
-    )
-    group.add_argument(
-        "--find-attachments",
-        nargs="?",
-        const="",
-        default=None,
-        help="Run a one-shot local plaintext attachment scan (optional filename query)",
-    )
-    group.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Compute incremental results without advancing persisted cursor/cache files or L2 clicks",
-    )
-    group.add_argument(
-        "--message-limit",
-        type=int,
-        default=50,
-        help="Max messages fetched per unread chat during one-shot poll (default: 50)",
-    )
+    group.add_argument("--read-only", action="store_true", default=None, help="Physically disable write and high-side-effect tools")
+    group.add_argument("--read-only-profile", choices=["strict", "compat"], default=None, help="Read-only tool surface: strict (default) or compat")
+    group.add_argument("--enable-p0-tools", action="store_true", default=None, help="Register P0 read-only radar and attachment tools")
+    group.add_argument("--policy-mode", choices=["allowlist", "denylist"], default=None, help="Chat access policy mode: allowlist or denylist")
+    group.add_argument("--allow-chats", action="append", default=None, help="Comma-separated or repeated allowed chat names")
+    group.add_argument("--allow-chats-file", default=None, help="Path to JSON/YAML chat allowlist config file")
+    group.add_argument("--deny-chats", action="append", default=None, help="Comma-separated or repeated excluded chat names")
+    group.add_argument("--deny-chats-file", default=None, help="Path to JSON/YAML chat denylist config file")
+    group.add_argument("--allow-empty-denylist", action="store_true", default=None, help="Explicitly permit an empty denylist")
+    group.add_argument("--state-file", default=None, help="Path to atomic JSON cursor & embedded title cache state file")
+    group.add_argument("--title-cache-file", default=None, help="Optional separate JSON file for truncated-name <-> full Header cache")
+    group.add_argument("--wechat-files-dir", default=None, help="Path to local WeChat 4.x plaintext files root")
+    group.add_argument("--allow-click-download", action="store_true", default=None, help="Opt-in L2 single-left-click auto-download (default OFF)")
+    group.add_argument("--max-click-download-mb", type=float, default=None, help="L2 file size safety cap in MB (default: 50.0)")
+    group.add_argument("--click-download-cooldown-sec", type=float, default=None, help="Cooldown seconds between L2 clicks (default: 2.0)")
+    group.add_argument("--download-timeout-sec", type=float, default=None, help="L2 disk-watch timeout in seconds (default: 15.0)")
+    group.add_argument("--attachment-time-window-sec", type=float, default=None, help="Default bounded L1 attachment time window in seconds (default: 1800.0)")
+    group.add_argument("--max-scroll-pages", type=int, default=None, help="Top-Active Unread Sweep max sidebar pages (default: 3)")
+    group.add_argument("--stop-after-clean-rows", type=int, default=None, help="Early stop after N consecutive non-unread non-pinned rows (default: 4)")
+    group.add_argument("--max-chats-per-poll", type=int, default=None, help="Max chat switches per poll cycle (default: 10)")
+    group.add_argument("--max-messages-per-chat", type=int, default=None, help="Hard server cap on messages read per chat (default: 50)")
+    group.add_argument("--min-action-delay-sec", type=float, default=None, help="Minimum humanized delay between chat switches/scrolls")
+    group.add_argument("--max-action-delay-sec", type=float, default=None, help="Maximum humanized delay between chat switches/scrolls")
+    group.add_argument("--poll-unread-sweep", action="store_true", help="Run a one-shot Top-Active Unread Sweep and print JSON")
+    group.add_argument("--poll-pinned", action="store_true", help="Run a one-shot pinned-only whitelist poll and print JSON")
+    group.add_argument("--find-attachments", nargs="?", const="", default=None, help="Run a one-shot local plaintext attachment scan")
+    group.add_argument("--dry-run", action="store_true", help="Compute incremental results without disk writes or L2 clicks")
+    group.add_argument("--message-limit", type=int, default=None, help="Max messages fetched per unread chat (capped by --max-messages-per-chat)")
 
 
 def config_from_cli_args(
@@ -197,9 +83,11 @@ def config_from_cli_args(
         max_click_download_mb=getattr(args, "max_click_download_mb", None),
         click_download_cooldown_sec=getattr(args, "click_download_cooldown_sec", None),
         download_timeout_sec=getattr(args, "download_timeout_sec", None),
+        attachment_time_window_sec=getattr(args, "attachment_time_window_sec", None),
         max_scroll_pages=getattr(args, "max_scroll_pages", None),
         stop_after_clean_rows=getattr(args, "stop_after_clean_rows", None),
         max_chats_per_poll=getattr(args, "max_chats_per_poll", None),
+        max_messages_per_chat=getattr(args, "max_messages_per_chat", None),
         min_action_delay_sec=getattr(args, "min_action_delay_sec", None),
         max_action_delay_sec=getattr(args, "max_action_delay_sec", None),
         enable_p0_tools=getattr(args, "enable_p0_tools", None),
@@ -212,15 +100,44 @@ def configure_mcp_server_from_env(
     *,
     env: Mapping[str, str] | None = None,
     radar_adapter: SidebarSweepAdapter | None = None,
-) -> P0GuardConfig:
+    gui_lock_factory: Callable[[], ContextManager[Any]] | None = None,
+) -> P0GuardConfig | None:
     """
-    Auto-mount P0 guard from `WECHAT_MCP_*` environment variables at module import time
-    so hosts importing `mcp_server.mcp` directly cannot bypass env-configured read-only protection.
-    No-op when no P0 environment variables are set.
+    Auto-mount P0 guard from `WECHAT_MCP_*` environment variables at import time (P1-7):
+    - If env alone is complete & valid -> mounts immediately.
+    - If env is partial/incomplete (e.g. `WECHAT_MCP_POLICY_MODE=denylist` awaiting CLI
+      `--deny-chats-file`) -> still strips write tools when `WECHAT_MCP_READ_ONLY=1` and
+      defers full validation error to call-time so `main()` can merge CLI cleanly while
+      direct-import calls fail closed!
     """
-    config = build_p0_config(env=env)
+    environ = os.environ if env is None else env
+    try:
+        config = build_p0_config(env=environ)
+    except ValueError as exc:
+        ro = False
+        try:
+            ro = parse_bool_flag(environ.get(ENV_READ_ONLY), default=False)
+        except ValueError:
+            ro = True
+        prof_raw = (environ.get(ENV_READ_ONLY_PROFILE) or "strict").strip().casefold()
+        prof = prof_raw if prof_raw in ("strict", "compat") else "strict"
+        fallback_cfg = P0GuardConfig(read_only=ro, read_only_profile=prof)  # type: ignore[arg-type]
+        apply_p0_guard(
+            mcp_server,
+            fallback_cfg,
+            radar_adapter=radar_adapter,
+            gui_lock_factory=gui_lock_factory,
+            deferred_config_error=str(exc),
+        )
+        return None
+
     if config.is_active:
-        apply_p0_guard(mcp_server, config, radar_adapter=radar_adapter)
+        apply_p0_guard(
+            mcp_server,
+            config,
+            radar_adapter=radar_adapter,
+            gui_lock_factory=gui_lock_factory,
+        )
     return config
 
 
@@ -230,11 +147,17 @@ def configure_mcp_server_from_args(
     *,
     env: Mapping[str, str] | None = None,
     radar_adapter: SidebarSweepAdapter | None = None,
+    gui_lock_factory: Callable[[], ContextManager[Any]] | None = None,
 ) -> P0GuardConfig:
-    """Apply P0 guard layer to `mcp_server` when any P0 flag or env var is active."""
+    """Merge CLI + env once and apply P0 guard layer to `mcp_server`."""
     config = config_from_cli_args(args, env=env)
     if config.is_active:
-        apply_p0_guard(mcp_server, config, radar_adapter=radar_adapter)
+        apply_p0_guard(
+            mcp_server,
+            config,
+            radar_adapter=radar_adapter,
+            gui_lock_factory=gui_lock_factory,
+        )
     return config
 
 
@@ -245,11 +168,7 @@ def maybe_run_p0_cli_command(
     radar_adapter: SidebarSweepAdapter | None = None,
     stdout: Any = None,
 ) -> int | None:
-    """
-    Execute one-shot CLI modes (`--poll-unread-sweep`, `--poll-pinned`,
-    `--find-attachments`) if requested, returning an integer exit code (`0` on ok,
-    `1` on failure, `2` on invalid config) or `None` if no one-shot mode was requested.
-    """
+    """Execute one-shot CLI modes with process-level GUI mutex and strict non-zero exit codes."""
     poll_sweep = bool(getattr(args, "poll_unread_sweep", False))
     poll_pinned = bool(getattr(args, "poll_pinned", False))
     find_query = getattr(args, "find_attachments", None)
@@ -262,7 +181,7 @@ def maybe_run_p0_cli_command(
     except ValueError as exc:
         out.write(
             json.dumps(
-                {"ok": False, "error": "invalid_config", "message": str(exc)},
+                {"ok": False, "error": "invalid_config", "detail": str(exc)},
                 ensure_ascii=False,
                 indent=2,
             )
@@ -275,13 +194,14 @@ def maybe_run_p0_cli_command(
             payload: dict[str, Any] = {
                 "ok": False,
                 "error": "files_dir_not_configured",
-                "message": "Provide --wechat-files-dir or WECHAT_MCP_FILES_DIR.",
+                "detail": "Provide --wechat-files-dir or WECHAT_MCP_FILES_DIR.",
             }
             out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
             return 1
         payload = find_local_attachments(
             config.wechat_files_dir,
             filename_query=find_query or None,
+            time_window_sec=config.attachment_time_window_sec,
         )
         out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         return 0 if payload.get("ok") else 1
@@ -290,19 +210,21 @@ def maybe_run_p0_cli_command(
         payload = {
             "ok": False,
             "error": "policy_not_configured",
-            "message": "Provide --allow-chats/--allow-chats-file or --deny-chats/--deny-chats-file.",
+            "detail": "Provide --allow-chats/--allow-chats-file or --deny-chats/--deny-chats-file.",
         }
         out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         return 1
 
     adapter = radar_adapter if radar_adapter is not None else ProductionWeChatRadarAdapter()
+    req_msg_limit = getattr(args, "message_limit", None)
+    eff_msg_limit = (
+        config.max_messages_per_chat
+        if req_msg_limit is None
+        else min(int(req_msg_limit), config.max_messages_per_chat)
+    )
+    dry_run = bool(getattr(args, "dry_run", False))
+
     try:
-        cursor_store = MessageCursorStore(config.state_file)
-        title_cache = (
-            TitleMappingCache(config.title_cache_file)
-            if config.title_cache_file is not None
-            else None
-        )
         retriever = AttachmentRetriever(
             config.wechat_files_dir,
             allow_click_download=config.allow_click_download,
@@ -310,27 +232,31 @@ def maybe_run_p0_cli_command(
             max_click_download_mb=config.max_click_download_mb,
             click_download_cooldown_sec=config.click_download_cooldown_sec,
             download_timeout_sec=config.download_timeout_sec,
+            time_window_sec=config.attachment_time_window_sec,
             click_callback=adapter.click_attachment_card,
         )
         radar = PinnedWhitelistRadar(
             config.allowlist,
             adapter,
-            cursor_store=cursor_store,
-            title_cache=title_cache,
+            state_file=config.state_file,
+            title_cache_file=config.title_cache_file,
             attachment_retriever=retriever,
             min_action_delay_sec=config.min_action_delay_sec,
             max_action_delay_sec=config.max_action_delay_sec,
+            gui_lock_factory=lambda: process_gui_mutex(config.state_file),
         )
-        dry_run = bool(getattr(args, "dry_run", False))
-        msg_limit = int(getattr(args, "message_limit", 50))
         payload = (
-            radar.poll_pinned_whitelist(message_limit=msg_limit, dry_run=dry_run)
+            radar.poll_pinned_whitelist(
+                max_chats_per_poll=config.max_chats_per_poll,
+                message_limit=eff_msg_limit,
+                dry_run=dry_run,
+            )
             if poll_pinned
             else radar.poll_unread_sweep(
                 max_scroll_pages=config.max_scroll_pages,
                 stop_after_clean_rows=config.stop_after_clean_rows,
                 max_chats_per_poll=config.max_chats_per_poll,
-                message_limit=msg_limit,
+                message_limit=eff_msg_limit,
                 dry_run=dry_run,
             )
         )
@@ -339,7 +265,7 @@ def maybe_run_p0_cli_command(
             "ok": False,
             "error": "corrupt_state",
             "error_code": "corrupt_state",
-            "message": str(exc),
+            "detail": str(exc),
             "quarantine_path": str(exc.quarantine_path) if exc.quarantine_path else None,
         }
 

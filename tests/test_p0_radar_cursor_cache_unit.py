@@ -32,8 +32,8 @@ from wechat_mcp.p0_guard import (
 @dataclass
 class _SyntheticRowSpec:
     raw_title: str
-    is_pinned: bool
-    badge: str | None = None  # None | "number" | "dot"
+    is_pinned: bool | None
+    badge: str | None = None
     red_avatar: bool = False
     embedded_red_circle: bool = False
     preview: str = "preview"
@@ -61,7 +61,7 @@ def _render_sidebar_page(
     for idx, spec in enumerate(specs):
         y0 = (12 + idx * row_height) * s
         row_rect = BoxRect(0, y0, w, rh)
-        if spec.is_pinned:
+        if spec.is_pinned is True:
             draw.rectangle((0, y0, w - 1, y0 + rh - 1), fill=pinned_bg)
         draw.line((12 * s, y0 + rh - 1, w - 12 * s, y0 + rh - 1), fill=(70, 70, 72))
 
@@ -72,7 +72,6 @@ def _render_sidebar_page(
             fill=av_color,
         )
         if spec.embedded_red_circle:
-            # P1-9 regression: 8x8 red circle STRICTLY INSIDE gray avatar's top-right quadrant!
             draw.ellipse(
                 (
                     int(av_rect.right - 11 * s),
@@ -182,300 +181,179 @@ def test_red_badge_detector_light_dark_2x_and_rejects_embedded_red_circle_in_gra
             assert detect_row_red_badge(img, rows[1].row_rect, rows[1].avatar_rect).badge_type == "dot"
             assert detect_row_red_badge(img, rows[2].row_rect, rows[2].avatar_rect).has_unread is False
             assert detect_row_red_badge(img, rows[3].row_rect, rows[3].avatar_rect).has_unread is False
-            # P1-9: 8x8 red circle strictly inside gray avatar MUST NOT false-positive!
             assert detect_row_red_badge(img, rows[4].row_rect, rows[4].avatar_rect).has_unread is False
 
     assert is_screen_locked_or_black(Image.new("RGB", (320, 480), (0, 0, 0))) is True
 
 
-def test_p0_2_four_zeros_on_denylist_header_denial_no_body_no_cache_no_cursor_no_echo(
+def test_p0_2_four_zeros_on_denylist_header_denial_and_zero_write_on_conflict(
     tmp_path: Path,
 ) -> None:
     img, rows = _render_sidebar_page(
         [
             _SyntheticRowSpec("私入财务...", is_pinned=False, badge="number"),
+            _SyntheticRowSpec("苏州铜盟&昆山...", is_pinned=False, badge="dot"),
             _SyntheticRowSpec("正常项目群", is_pinned=False, badge="dot"),
         ]
     )
     state_file = tmp_path / "deny_state.json"
+    cache_file = tmp_path / "deny_cache.json"
+
+    # Pre-seed title_cache with 苏州铜盟&昆山... -> 苏州铜盟&昆山顺天A群
+    tc = TitleMappingCache(cache_file)
+    tc.record("苏州铜盟&昆山...", "苏州铜盟&昆山顺天A群", canonical_name="苏州铜盟&昆山顺天A群")
+    cache_bytes_before = cache_file.read_bytes()
+
     policy = ChatAllowlist(mode="denylist", excluded_rules=[ChatRule("私人财务敏感群")])
     adapter = _TwoStepFakeAdapter(
         pages=[SidebarFrame(image=img, rows=rows, has_more_pages=False)],
         header_map={
             "私入财务...": "私人财务敏感群",
+            "苏州铜盟&昆山...": "苏州铜盟&昆山顺天B群",  # collides with cached A群!
             "正常项目群": "正常项目群",
         },
         messages_map={
-            "私入财务...": MessagePageSnapshot(
-                messages=({"sender": "OTHER", "time": "15:00", "text": "机密密码"},)
-            ),
-            "正常项目群": MessagePageSnapshot(
-                messages=({"sender": "OTHER", "time": "15:01", "text": "正常业务进展"},)
-            ),
+            "私入财务...": MessagePageSnapshot(messages=({"sender": "OTHER", "text": "机密密码"},)),
+            "苏州铜盟&昆山...": MessagePageSnapshot(messages=({"sender": "OTHER", "text": "碰撞消息"},)),
+            "正常项目群": MessagePageSnapshot(messages=({"sender": "OTHER", "text": "正常业务进展"},)),
         },
     )
 
-    res = PinnedWhitelistRadar(
-        policy, adapter, cursor_store=MessageCursorStore(state_file)
-    ).poll_unread_sweep()
-
-    # FOUR ZEROS verified:
-    # 1. Zero message body reads for denied chat!
-    assert "私入财务..." not in adapter.read_chats
-    assert adapter.read_chats == ["正常项目群"]
-    # 2. Zero sensitive chat names echoed in response JSON!
-    dumped_res = json.dumps(res, ensure_ascii=False)
-    assert "私人财务敏感群" not in dumped_res
-    assert "机密密码" not in dumped_res
-    assert res["denied_after_header_count"] == 1
-    assert res["clicked_chats"] == ["正常项目群"]
-    # 3 & 4. Zero title_cache writes and zero cursor writes for denied chat!
-    persisted = json.loads(state_file.read_text(encoding="utf-8"))
-    dumped_state = json.dumps(persisted, ensure_ascii=False)
-    assert "私人财务敏感群" not in dumped_state
-    assert "私入财务" not in dumped_state
-    assert "正常项目群" in persisted["chats"]
-
-
-def test_p0_3_header_veto_blocks_missing_mismatched_and_ambiguous_headers(tmp_path: Path) -> None:
-    img, rows = _render_sidebar_page(
-        [
-            _SyntheticRowSpec("苏州铜盟&昆山...", is_pinned=False, badge="number"),
-            _SyntheticRowSpec("佰润--顺天...", is_pinned=False, badge="dot"),
-        ]
-    )
-    state_file = tmp_path / "hdr_veto.json"
-    cache_file = tmp_path / "hdr_cache.json"
-    # Pre-seed cache with a cached mapping for "苏州铜盟&昆山..." -> "苏州铜盟&昆山顺天A群"
-    tc = TitleMappingCache(cache_file)
-    tc.record("苏州铜盟&昆山...", "苏州铜盟&昆山顺天A群", canonical_name="苏州铜盟&昆山顺天A群")
-
-    policy = ChatAllowlist(
-        [
-            ChatRule("苏州铜盟&昆山顺天A群", prefix_matches=("苏州铜盟&昆山",)),
-            ChatRule("苏州铜盟&昆山顺天B群"),
-            ChatRule("佰润--顺天沟通群", prefix_matches=("佰润--顺天",)),
-        ],
-        mode="allowlist",
-    )
-    # Row 1 opens colliding distinct full header B群 -> conflict/ambiguous -> skipped!
-    # Row 2 fails Header OCR (None) -> MUST NOT fall back to sidebar/cache -> denied!
-    adapter = _TwoStepFakeAdapter(
-        pages=[SidebarFrame(image=img, rows=rows, has_more_pages=False)],
-        header_map={
-            "苏州铜盟&昆山...": "苏州铜盟&昆山顺天B群",
-            "佰润--顺天...": None,
-        },
-        messages_map={
-            "苏州铜盟&昆山...": MessagePageSnapshot(messages=({"sender": "OTHER", "text": "B群消息"},)),
-            "佰润--顺天...": MessagePageSnapshot(messages=({"sender": "OTHER", "text": "未知消息"},)),
-        },
-    )
     res = PinnedWhitelistRadar(
         policy,
         adapter,
-        cursor_store=MessageCursorStore(state_file),
-        title_cache=TitleMappingCache(cache_file),
+        state_file=state_file,
+        title_cache_file=cache_file,
     ).poll_unread_sweep()
-    assert adapter.read_chats == []
-    assert res["clicked_chats"] == []
-    assert res["ambiguous_skipped_count"] == 1
+
+    # Denied & conflicted chats BOTH have 0 body reads!
+    assert adapter.read_chats == ["正常项目群"]
     assert res["denied_after_header_count"] == 1
+    assert res["ambiguous_skipped_count"] == 1
+    assert "私人财务敏感群" not in json.dumps(res, ensure_ascii=False)
+
+    # P0-2 conflict zero-write: conflicted B群 MUST NOT be written to title_cache!
+    cache_after = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert "苏州铜盟&昆山顺天B群" not in json.dumps(cache_after, ensure_ascii=False)
+    assert cache_after["mappings"]["苏州铜盟&昆山"]["full_header"] == "苏州铜盟&昆山顺天A群"
+    assert cache_after["mappings"]["苏州铜盟&昆山"]["ambiguous"] is False
+    assert "私人财务敏感群" not in json.dumps(cache_after, ensure_ascii=False)
+    assert cache_bytes_before != cache_file.read_bytes()  # only 正常项目群 was learned
 
 
-def test_multipage_sweep_ordered_overlap_early_stop_deferred_commit_and_pinned_zone(
-    tmp_path: Path,
-) -> None:
+def test_p0_1_page2_capture_error_returns_ok_false_and_commits_nothing(tmp_path: Path) -> None:
     img0, rows0 = _render_sidebar_page(
-        [
-            _SyntheticRowSpec("置顶干净1", is_pinned=True, badge=None),
-            _SyntheticRowSpec("置顶干净2", is_pinned=True, badge=None),
-            _SyntheticRowSpec("置顶干净3", is_pinned=True, badge=None),
-            _SyntheticRowSpec("苏州铜盟&昆山顺天", is_pinned=True, badge="number"),
-            _SyntheticRowSpec("佰润—顺天沟通群", is_pinned=False, badge="dot", time_text="14:18"),
-        ]
+        [_SyntheticRowSpec("苏州铜盟&昆山顺天", is_pinned=True, badge="number")]
     )
-    # Page 1 starts with overlapping "佰润—顺天沟通群" (must NOT double-click!), then 1 unread + 3 clean -> early stop!
-    img1, rows1 = _render_sidebar_page(
-        [
-            _SyntheticRowSpec("佰润—顺天沟通群", is_pinned=False, badge="dot", time_text="14:18", preview="changed preview"),
-            _SyntheticRowSpec("伊顿项目群", is_pinned=False, badge="number", time_text="14:15"),
-            _SyntheticRowSpec("死群1", is_pinned=False, badge=None),
-            _SyntheticRowSpec("死群2", is_pinned=False, badge=None),
-            _SyntheticRowSpec("死群3", is_pinned=False, badge=None),
-        ]
-    )
-    img2, rows2 = _render_sidebar_page([_SyntheticRowSpec("第三屏", is_pinned=False, badge="number")])
-
-    policy = ChatAllowlist(
-        [
-            ChatRule("置顶干净1"),
-            ChatRule("置顶干净2"),
-            ChatRule("置顶干净3"),
-            ChatRule("苏州铜盟&昆山顺天"),
-            ChatRule("佰润--顺天沟通群"),
-            ChatRule("伊顿项目群"),
-        ],
-        mode="allowlist",
-    )
-    state_file = tmp_path / "sweep_state.json"
+    state_file = tmp_path / "page2_err.json"
+    policy = ChatAllowlist([ChatRule("苏州铜盟&昆山顺天")], mode="allowlist")
     adapter = _TwoStepFakeAdapter(
         pages=[
             SidebarFrame(image=img0, rows=rows0, has_more_pages=True, pinned_zone_detected=True),
-            SidebarFrame(image=img1, rows=rows1, has_more_pages=True, pinned_zone_detected=True),
-            SidebarFrame(image=img2, rows=rows2, has_more_pages=False, pinned_zone_detected=True),
+            SidebarFrame(
+                image=None,
+                rows=(),
+                error_kind="window_unavailable",
+                window_unavailable_reason="window_minimized",
+            ),
         ],
-        header_map={
-            "苏州铜盟&昆山顺天": "苏州铜盟&昆山顺天",
-            "佰润—顺天沟通群": "佰润--顺天沟通群",
-            "伊顿项目群": "伊顿项目群",
-        },
-        messages_map={
-            "苏州铜盟&昆山顺天": MessagePageSnapshot(
-                messages=({"sender": "OTHER", "time": "14:20", "text": "铜价"},), has_more=True, next_offset=1
-            ),
-            "佰润—顺天沟通群": MessagePageSnapshot(
-                messages=({"sender": "OTHER", "time": "14:18", "text": "图纸"},)
-            ),
-            "伊顿项目群": MessagePageSnapshot(
-                messages=({"sender": "OTHER", "time": "14:15", "text": "排产"},)
-            ),
-        },
+        header_map={"苏州铜盟&昆山顺天": "苏州铜盟&昆山顺天"},
+        messages_map={"苏州铜盟&昆山顺天": MessagePageSnapshot(messages=({"sender": "OTHER", "text": "消息"},))},
     )
 
-    sleeps: list[float] = []
-    res = PinnedWhitelistRadar(
-        policy,
-        adapter,
-        cursor_store=MessageCursorStore(state_file),
-        min_action_delay_sec=0.05,
-        max_action_delay_sec=0.1,
-        sleep_fn=sleeps.append,
-        rng=random.Random(7),
-    ).poll_unread_sweep(max_scroll_pages=3, stop_after_clean_rows=3, max_chats_per_poll=10)
-
-    assert res["status"] == "polled"
-    assert res["pages_scanned"] == 2
-    assert res["scroll_count"] == 1
-    assert res["early_stop_reason"] == "clean_rows_threshold"
-    assert 2 not in adapter.captured_pages
-    assert adapter.selected_rows == ["苏州铜盟&昆山顺天", "佰润—顺天沟通群", "伊顿项目群"]
-    assert res["chats"]["苏州铜盟&昆山顺天"]["has_more"] is True
-    assert res["chats"]["苏州铜盟&昆山顺天"]["possible_gap"] is True
-
-    # P1-5: Deferred commit — crash on 2nd chat leaves state file UNCHANGED (zero partial commit)!
-    crash_state = tmp_path / "crash_state.json"
-    crash_adapter = _TwoStepFakeAdapter(
-        pages=[SidebarFrame(image=img0, rows=rows0, has_more_pages=False, pinned_zone_detected=True)],
-        header_map=adapter.header_map,
-        messages_map=adapter.messages_map,
-        on_read_error_for="佰润—顺天沟通群",
+    res = PinnedWhitelistRadar(policy, adapter, state_file=state_file).poll_unread_sweep(
+        max_scroll_pages=2
     )
-    with pytest.raises(RuntimeError, match="simulated crash"):
-        PinnedWhitelistRadar(
-            policy, crash_adapter, cursor_store=MessageCursorStore(crash_state)
-        ).poll_unread_sweep()
-    assert not crash_state.exists()
-
-    # P1-1: Unrecognized pinned zone in poll_pinned_whitelist reports explicit status!
-    unrec_adapter = _TwoStepFakeAdapter(
-        pages=[SidebarFrame(image=img0, rows=rows0, has_more_pages=False, pinned_zone_detected=False)],
-        header_map={},
-        messages_map={},
-    )
-    r_unrec = PinnedWhitelistRadar(policy, unrec_adapter).poll_pinned_whitelist()
-    assert r_unrec["status"] == "pinned_zone_unrecognized"
+    assert res["ok"] is False
+    assert res["status"] == "partial_error"
+    assert res["error_code"] == "window_unavailable"
+    assert res["committed"] is False
+    assert not state_file.exists()
 
 
-def test_cursor_gap_reporting_corrupt_state_quarantine_and_gui_lock_serialization(
+def test_p1_6_periodic_repeat_window_and_p1_8_utf8_quarantine_and_per_key_merge(
     tmp_path: Path,
 ) -> None:
-    # 1. P1-6 Gap & identical-window ambiguity reporting
-    sf = tmp_path / "gap_state.json"
-    store = MessageCursorStore(sf, max_window_size=5)
-    d1 = store.diff_and_advance(
-        "群A",
-        [
-            {"sender": "OTHER", "time": "10:00", "text": "收到"},
-            {"sender": "OTHER", "text": "收到"},
-        ],
-    )
+    # 1. P1-6: Two alternating distinct messages [A, B] repeating with has_more=True & no unique timestamps!
+    sf = tmp_path / "periodic.json"
+    store = MessageCursorStore(sf, max_window_size=10)
+    batch = [
+        {"sender": "OTHER", "text": "收到"},
+        {"sender": "ME", "text": "好的"},
+    ]
+    d1 = store.diff_and_advance("群A", batch)
     assert d1.overlap_status == "initial"
-    assert d1.possible_gap is False
-
-    # Same 2x "收到" window with has_more=True flags ambiguous_identical_window!
-    d2 = store.diff_and_advance(
-        "群A",
-        [
-            {"sender": "OTHER", "time": "10:00", "text": "收到"},
-            {"sender": "OTHER", "text": "收到"},
-        ],
-        upstream_has_more=True,
-    )
-    assert d2.overlap_status == "ambiguous_identical_window"
+    d2 = store.diff_and_advance("群A", batch, upstream_has_more=True)
+    assert d2.overlap_status == "ambiguous_periodic_window"
     assert d2.possible_gap is True
 
-    # Complete jump with zero overlap flags no_overlap_gap!
-    d3 = store.diff_and_advance(
-        "群A",
-        [{"sender": "OTHER", "time": "11:30", "text": "全新消息"}],
+    # 2. P1-8: Corrupt UTF-8 bytes quarantined once by content hash, and dry_run writes ZERO backups!
+    bad_utf8 = tmp_path / "bad_utf8.json"
+    bad_utf8.write_bytes(b"\xff\xfe\x80\x81")
+    with pytest.raises(CorruptStateError) as e_dry:
+        MessageCursorStore(bad_utf8, dry_run=True)
+    assert e_dry.value.quarantine_path is None
+    assert not list(tmp_path.glob("bad_utf8.json.corrupt.*"))
+
+    with pytest.raises(CorruptStateError) as e1:
+        MessageCursorStore(bad_utf8, dry_run=False)
+    with pytest.raises(CorruptStateError) as e2:
+        MessageCursorStore(bad_utf8, dry_run=False)
+    backups = list(tmp_path.glob("bad_utf8.json.corrupt.*"))
+    assert len(backups) == 1  # content-hash deduplicated!
+    assert e1.value.quarantine_path == e2.value.quarantine_path == backups[0]
+
+    # 3. P1-8: Concurrent two-writer TitleMappingCache preserves BOTH keys & monotone ambiguous!
+    tc_path = tmp_path / "shared_tc.json"
+    w1 = TitleMappingCache(tc_path)
+    w2 = TitleMappingCache(tc_path)
+    w1.record("群甲...", "群甲完整名", canonical_name="群甲完整名")
+    w2.record("群乙...", "群乙完整名", canonical_name="群乙完整名")
+    final_tc = TitleMappingCache(tc_path)
+    assert final_tc.lookup("群甲...") is not None
+    assert final_tc.lookup("群乙...") is not None
+
+    # Monotone ambiguous: once flagged on disk, stale writer cannot clear ambiguous=True!
+    w_stale = TitleMappingCache(tc_path)
+    w_conflict = TitleMappingCache(tc_path)
+    w_conflict.record("群甲...", "群甲另一个完整名")
+    assert TitleMappingCache(tc_path).get_raw_entry("群甲...").ambiguous is True
+    w_stale.record("群甲...", "群甲完整名", canonical_name="群甲完整名")
+    assert TitleMappingCache(tc_path).get_raw_entry("群甲...").ambiguous is True
+
+
+def test_p0_6_pinned_preset_obeys_max_chats_cap_and_p1_1_unknown_zone_no_false_early_stop() -> None:
+    # P0-6: poll_pinned_whitelist strictly obeys max_chats_per_poll=1 even with 5 allowlisted chats!
+    img, rows = _render_sidebar_page(
+        [
+            _SyntheticRowSpec("群1", is_pinned=True, badge="number"),
+            _SyntheticRowSpec("群2", is_pinned=True, badge="number"),
+        ]
     )
-    assert d3.overlap_status == "no_overlap_gap"
-    assert d3.possible_gap is True
-
-    # 2. P1-8 Corrupt state file quarantine (never silently wiped!)
-    corrupt_path = tmp_path / "corrupt_state.json"
-    corrupt_path.write_text("{broken-json", encoding="utf-8")
-    with pytest.raises(CorruptStateError) as exc_info:
-        MessageCursorStore(corrupt_path)
-    assert exc_info.value.quarantine_path is not None
-    assert exc_info.value.quarantine_path.exists()
-
-    # 3. P0-8 GUI lock serialization + cancellation
-    lock = threading.Lock()
-    in_flight = {"cur": 0, "max": 0}
-
-    @contextmanager
-    def tracked_lock():
-        with lock:
-            in_flight["cur"] += 1
-            in_flight["max"] = max(in_flight["max"], in_flight["cur"])
-            time.sleep(0.03)
-            try:
-                yield
-            finally:
-                in_flight["cur"] -= 1
-
-    img, rows = _render_sidebar_page([_SyntheticRowSpec("群A", is_pinned=True, badge="dot")])
-    pol = ChatAllowlist([ChatRule("群A")], mode="allowlist")
-
-    def worker():
-        ad = _TwoStepFakeAdapter(
-            pages=[SidebarFrame(image=img, rows=rows, has_more_pages=False, pinned_zone_detected=True)],
-            header_map={"群A": "群A"},
-            messages_map={"群A": MessagePageSnapshot(messages=({"sender": "OTHER", "text": "hi"},))},
-        )
-        PinnedWhitelistRadar(pol, ad, gui_lock_factory=tracked_lock).poll_unread_sweep()
-
-    t1 = threading.Thread(target=worker)
-    t2 = threading.Thread(target=worker)
-    t1.start()
-    t2.start()
-    t1.join()
-    t2.join()
-    assert in_flight["max"] == 1
-
-    # Cancellation raises cleanly before clicking!
-    class _Cancelled(BaseException):
-        pass
-
-    ad_cancel = _TwoStepFakeAdapter(
+    pol = ChatAllowlist([ChatRule(f"群{i}") for i in range(1, 6)], mode="allowlist")
+    ad = _TwoStepFakeAdapter(
         pages=[SidebarFrame(image=img, rows=rows, has_more_pages=False, pinned_zone_detected=True)],
-        header_map={"群A": "群A"},
-        messages_map={},
+        header_map={"群1": "群1", "群2": "群2"},
+        messages_map={"群1": MessagePageSnapshot(messages=({"sender": "OTHER", "text": "m1"},))},
     )
-    with pytest.raises(_Cancelled):
-        PinnedWhitelistRadar(
-            pol, ad_cancel, check_cancelled_fn=lambda: (_ for _ in ()).throw(_Cancelled())
-        ).poll_unread_sweep()
-    assert ad_cancel.selected_rows == []
+    res = PinnedWhitelistRadar(pol, ad).poll_pinned_whitelist(max_chats_per_poll=1)
+    assert res["truncated_by_chat_limit"] is True
+    assert len(ad.selected_rows) == 1
+
+    # P1-1: Unknown-zone clean rows (`is_pinned=None`) MUST NOT trigger non-pinned early stop!
+    img_u, rows_u = _render_sidebar_page(
+        [
+            _SyntheticRowSpec("未知区干净1", is_pinned=None, badge=None),
+            _SyntheticRowSpec("未知区干净2", is_pinned=None, badge=None),
+            _SyntheticRowSpec("群1", is_pinned=None, badge="dot"),
+        ]
+    )
+    pol_u = ChatAllowlist([ChatRule("未知区干净1"), ChatRule("未知区干净2"), ChatRule("群1")], mode="allowlist")
+    ad_u = _TwoStepFakeAdapter(
+        pages=[SidebarFrame(image=img_u, rows=rows_u, has_more_pages=False, pinned_zone_detected=False)],
+        header_map={"群1": "群1"},
+        messages_map={"群1": MessagePageSnapshot(messages=({"sender": "OTHER", "text": "hit"},))},
+    )
+    res_u = PinnedWhitelistRadar(pol_u, ad_u).poll_unread_sweep(stop_after_clean_rows=1)
+    assert res_u["clicked_chats"] == ["群1"]
+    assert res_u["early_stop_reason"] != "clean_rows_threshold"

@@ -1,7 +1,7 @@
 """
 [INPUT]: 依赖 Python 标准库 dataclasses、os、pathlib、typing；依赖 allowlist.py 的 ChatAllowlist、ChatRule、PolicyMode；依赖 yaml_loader.py 的 parse_simple_yaml、parse_strict_json
 [OUTPUT]: 导出 ReadOnlyProfile、P0GuardConfig、parse_bool_flag、load_allowlist_file、parse_inline_allow_chats、build_p0_config
-[POS]: p0_guard 的严格单语义配置加载层，校验 Schema/路径隔离并合并 CLI 与 WECHAT_MCP_* 环境变量
+[POS]: p0_guard 的严格单语义配置加载层，逐源校验 mode 与 allow_empty_denylist 透传、锁死服务端消息/切群配额与路径隔离
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
 from __future__ import annotations
@@ -31,9 +31,11 @@ ENV_ALLOW_CLICK_DOWNLOAD = "WECHAT_MCP_ALLOW_CLICK_DOWNLOAD"
 ENV_MAX_CLICK_DOWNLOAD_MB = "WECHAT_MCP_MAX_CLICK_DOWNLOAD_MB"
 ENV_CLICK_DOWNLOAD_COOLDOWN_SEC = "WECHAT_MCP_CLICK_DOWNLOAD_COOLDOWN_SEC"
 ENV_DOWNLOAD_TIMEOUT_SEC = "WECHAT_MCP_DOWNLOAD_TIMEOUT_SEC"
+ENV_ATTACHMENT_TIME_WINDOW_SEC = "WECHAT_MCP_ATTACHMENT_TIME_WINDOW_SEC"
 ENV_MAX_SCROLL_PAGES = "WECHAT_MCP_MAX_SCROLL_PAGES"
 ENV_STOP_AFTER_CLEAN_ROWS = "WECHAT_MCP_STOP_AFTER_CLEAN_ROWS"
 ENV_MAX_CHATS_PER_POLL = "WECHAT_MCP_MAX_CHATS_PER_POLL"
+ENV_MAX_MESSAGES_PER_CHAT = "WECHAT_MCP_MAX_MESSAGES_PER_CHAT"
 ENV_MIN_ACTION_DELAY_SEC = "WECHAT_MCP_MIN_ACTION_DELAY_SEC"
 ENV_MAX_ACTION_DELAY_SEC = "WECHAT_MCP_MAX_ACTION_DELAY_SEC"
 ENV_P0_TOOLS = "WECHAT_MCP_P0_TOOLS"
@@ -98,7 +100,7 @@ def _parse_policy_payload(
     *,
     default_mode: PolicyMode = "allowlist",
     allow_empty_denylist_override: bool = False,
-) -> tuple[PolicyMode, list[ChatRule], list[ChatRule]]:
+) -> tuple[PolicyMode, list[ChatRule], list[ChatRule], bool]:
     if isinstance(data, list):
         parsed = _parse_rule_list(data)
         if default_mode == "denylist":
@@ -106,8 +108,8 @@ def _parse_policy_payload(
                 raise ValueError(
                     "Denylist config has no excluded rules; set allow_empty_denylist=true to permit an empty denylist"
                 )
-            return ("denylist", [], parsed)
-        return ("allowlist", parsed, [])
+            return ("denylist", [], parsed, allow_empty_denylist_override)
+        return ("allowlist", parsed, [], False)
 
     if not isinstance(data, dict):
         raise ValueError("Policy config must be a JSON/YAML object or list")
@@ -158,7 +160,7 @@ def _parse_policy_payload(
         raise ValueError(
             "mode='denylist' requires at least one excluded chat rule unless allow_empty_denylist=true"
         )
-    return mode, allow_rules, deny_rules
+    return mode, allow_rules, deny_rules, allow_empty_deny
 
 
 def load_allowlist_file(
@@ -174,24 +176,31 @@ def load_allowlist_file(
     if suffix == ".json":
         data = parse_strict_json(text)
     elif suffix in (".yaml", ".yml"):
-        # Always use our deterministic strict parser (zero drift with/without PyYAML).
         data = parse_simple_yaml(text)
     else:
         stripped = text.lstrip()
-        if stripped.startswith("{") or stripped.startswith("["):
-            data = parse_strict_json(text)
-        else:
-            data = parse_simple_yaml(text)
+        data = (
+            parse_strict_json(text)
+            if (stripped.startswith("{") or stripped.startswith("["))
+            else parse_simple_yaml(text)
+        )
 
-    mode, allow_rules, deny_rules = _parse_policy_payload(
+    mode, allow_rules, deny_rules, empty_auth = _parse_policy_payload(
         data,
         default_mode=default_mode,
         allow_empty_denylist_override=allow_empty_denylist,
     )
-    return ChatAllowlist(allow_rules, mode=mode, excluded_rules=deny_rules)
+    return ChatAllowlist(
+        allow_rules,
+        mode=mode,
+        excluded_rules=deny_rules,
+        allow_empty_denylist=empty_auth,
+    )
 
 
-def parse_inline_allow_chats(values: Sequence[str] | str | None) -> list[ChatRule]:
+def parse_inline_allow_chats(
+    values: Sequence[str] | str | None, *, expected_mode: PolicyMode | None = None
+) -> list[ChatRule]:
     """Parse inline `--allow-chats` / `--deny-chats` specifications strictly."""
     if values is None:
         return []
@@ -202,10 +211,16 @@ def parse_inline_allow_chats(values: Sequence[str] | str | None) -> list[ChatRul
         if not s:
             continue
         if s.startswith("[") or s.startswith("{"):
-            _, a_rules, d_rules = _parse_policy_payload(
-                parse_strict_json(s), allow_empty_denylist_override=True
+            mode, a_rules, d_rules, _ = _parse_policy_payload(
+                parse_strict_json(s),
+                default_mode=expected_mode or "allowlist",
+                allow_empty_denylist_override=True,
             )
-            rules.extend(a_rules or d_rules)
+            if expected_mode is not None and mode != expected_mode:
+                raise ValueError(
+                    f"Inline policy mode {mode!r} conflicts with expected {expected_mode!r}"
+                )
+            rules.extend(d_rules if mode == "denylist" else a_rules)
             continue
         for piece in s.replace("\n", ",").split(","):
             if piece.strip():
@@ -233,9 +248,11 @@ class P0GuardConfig:
     max_click_download_mb: float = 50.0
     click_download_cooldown_sec: float = 2.0
     download_timeout_sec: float = 15.0
+    attachment_time_window_sec: float = 1800.0
     max_scroll_pages: int = 3
     stop_after_clean_rows: int = 4
     max_chats_per_poll: int = 10
+    max_messages_per_chat: int = 50
     min_action_delay_sec: float = 0.0
     max_action_delay_sec: float = 0.0
     enable_p0_tools: bool = False
@@ -243,8 +260,15 @@ class P0GuardConfig:
     def __post_init__(self) -> None:
         if self.read_only_profile not in ("strict", "compat"):
             raise ValueError(f"Unsupported read_only_profile: {self.read_only_profile!r}")
+        if self.max_messages_per_chat < 1 or self.max_messages_per_chat > 200:
+            raise ValueError("max_messages_per_chat must be between 1 and 200")
+        if self.attachment_time_window_sec <= 0:
+            raise ValueError("attachment_time_window_sec must be > 0")
         if self.state_file is not None and self.title_cache_file is not None:
-            if self.state_file.expanduser().resolve(strict=False) == self.title_cache_file.expanduser().resolve(strict=False):
+            if (
+                self.state_file.expanduser().resolve(strict=False)
+                == self.title_cache_file.expanduser().resolve(strict=False)
+            ):
                 raise ValueError("state_file and title_cache_file must not resolve to the same path")
 
     @property
@@ -277,9 +301,11 @@ def build_p0_config(
     max_click_download_mb: float | None = None,
     click_download_cooldown_sec: float | None = None,
     download_timeout_sec: float | None = None,
+    attachment_time_window_sec: float | None = None,
     max_scroll_pages: int | None = None,
     stop_after_clean_rows: int | None = None,
     max_chats_per_poll: int | None = None,
+    max_messages_per_chat: int | None = None,
     min_action_delay_sec: float | None = None,
     max_action_delay_sec: float | None = None,
     enable_p0_tools: bool | None = None,
@@ -330,13 +356,10 @@ def build_p0_config(
         [environ[ENV_DENY_CHATS]] if environ.get(ENV_DENY_CHATS) else []
     )
 
-    has_allow_source = bool(allow_file or inline_allow)
-    has_deny_source = bool(deny_file or inline_deny)
-
     allow_rules: list[ChatRule] = []
     deny_rules: list[ChatRule] = []
     detected_mode: PolicyMode = explicit_mode or "allowlist"
-    policy_configured = explicit_mode is not None or has_allow_source or has_deny_source
+    policy_configured = bool(explicit_mode or allow_file or deny_file or inline_allow or inline_deny)
 
     if allow_file:
         loaded = load_allowlist_file(
@@ -349,37 +372,57 @@ def build_p0_config(
                 f"Policy file mode {loaded.mode!r} conflicts with explicit --policy-mode={explicit_mode!r}"
             )
         detected_mode = loaded.mode
+        resolved_empty_deny = resolved_empty_deny or loaded.allow_empty_denylist
         allow_rules.extend(loaded.rules)
         deny_rules.extend(loaded.excluded_rules)
 
     if deny_file:
-        if explicit_mode == "allowlist":
-            raise ValueError("Cannot pass --deny-chats-file when --policy-mode=allowlist")
-        detected_mode = "denylist"
+        if explicit_mode == "allowlist" or (allow_file and detected_mode == "allowlist"):
+            raise ValueError("Cannot pass --deny-chats-file alongside allowlist mode/file")
         loaded_deny = load_allowlist_file(
             deny_file,
             default_mode="denylist",
             allow_empty_denylist=resolved_empty_deny,
         )
+        # P0-7: Explicitly verify deny file declares denylist mode (never silently drop allow rules!).
+        if loaded_deny.mode != "denylist":
+            raise ValueError(
+                f"--deny-chats-file {deny_file!r} declares mode={loaded_deny.mode!r}, expected 'denylist'"
+            )
+        detected_mode = "denylist"
+        resolved_empty_deny = resolved_empty_deny or loaded_deny.allow_empty_denylist
         deny_rules.extend(loaded_deny.excluded_rules)
 
     if inline_allow:
-        allow_rules.extend(parse_inline_allow_chats(inline_allow))
+        if detected_mode == "denylist" and (explicit_mode == "denylist" or deny_file or inline_deny):
+            raise ValueError("Cannot pass --allow-chats in denylist mode")
+        allow_rules.extend(parse_inline_allow_chats(inline_allow, expected_mode="allowlist"))
+
     if inline_deny:
-        if explicit_mode == "allowlist":
-            raise ValueError("Cannot pass --deny-chats when --policy-mode=allowlist")
+        if explicit_mode == "allowlist" or allow_rules:
+            raise ValueError("Cannot pass --deny-chats alongside allowlist mode/rules")
         detected_mode = "denylist"
-        deny_rules.extend(parse_inline_allow_chats(inline_deny))
+        deny_rules.extend(parse_inline_allow_chats(inline_deny, expected_mode="denylist"))
 
     if allow_rules and deny_rules:
         raise ValueError("Cannot mix allowlist and denylist chat rules simultaneously")
-    if policy_configured and detected_mode == "denylist" and not deny_rules and not resolved_empty_deny:
+    if (
+        policy_configured
+        and detected_mode == "denylist"
+        and not deny_rules
+        and not resolved_empty_deny
+    ):
         raise ValueError(
             "denylist mode requires at least one excluded chat rule unless allow_empty_denylist=true"
         )
 
     resolved_allowlist = (
-        ChatAllowlist(allow_rules, mode=detected_mode, excluded_rules=deny_rules)
+        ChatAllowlist(
+            allow_rules,
+            mode=detected_mode,
+            excluded_rules=deny_rules,
+            allow_empty_denylist=resolved_empty_deny,
+        )
         if policy_configured
         else None
     )
@@ -399,15 +442,17 @@ def build_p0_config(
     max_mb = _opt_float(max_click_download_mb, ENV_MAX_CLICK_DOWNLOAD_MB, 50.0)
     cooldown = _opt_float(click_download_cooldown_sec, ENV_CLICK_DOWNLOAD_COOLDOWN_SEC, 2.0)
     timeout = _opt_float(download_timeout_sec, ENV_DOWNLOAD_TIMEOUT_SEC, 15.0)
+    att_win = _opt_float(attachment_time_window_sec, ENV_ATTACHMENT_TIME_WINDOW_SEC, 1800.0)
     max_pages = _opt_int(max_scroll_pages, ENV_MAX_SCROLL_PAGES, 3)
     clean_rows = _opt_int(stop_after_clean_rows, ENV_STOP_AFTER_CLEAN_ROWS, 4)
     max_chats = _opt_int(max_chats_per_poll, ENV_MAX_CHATS_PER_POLL, 10)
+    max_msgs = _opt_int(max_messages_per_chat, ENV_MAX_MESSAGES_PER_CHAT, 50)
     min_delay = _opt_float(min_action_delay_sec, ENV_MIN_ACTION_DELAY_SEC, 0.0)
     max_delay = _opt_float(max_action_delay_sec, ENV_MAX_ACTION_DELAY_SEC, 0.0)
 
-    if max_mb <= 0 or cooldown < 0 or timeout <= 0:
+    if max_mb <= 0 or cooldown < 0 or timeout <= 0 or att_win <= 0:
         raise ValueError("Invalid attachment download guardrail parameters")
-    if max_pages < 1 or clean_rows < 1 or max_chats < 1:
+    if max_pages < 1 or clean_rows < 1 or max_chats < 1 or not (1 <= max_msgs <= 200):
         raise ValueError("Invalid radar sweep limit parameters")
     if min_delay < 0 or max_delay < 0 or max_delay < min_delay:
         raise ValueError("Invalid action delay range")
@@ -425,9 +470,11 @@ def build_p0_config(
         max_click_download_mb=max_mb,
         click_download_cooldown_sec=cooldown,
         download_timeout_sec=timeout,
+        attachment_time_window_sec=att_win,
         max_scroll_pages=max_pages,
         stop_after_clean_rows=clean_rows,
         max_chats_per_poll=max_chats,
+        max_messages_per_chat=max_msgs,
         min_action_delay_sec=min_delay,
         max_action_delay_sec=max_delay,
         enable_p0_tools=resolved_enable_tools,

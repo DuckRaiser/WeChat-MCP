@@ -1,7 +1,7 @@
 """
-[INPUT]: 依赖 Python 标准库 dataclasses、datetime、hashlib、json、pathlib、re、typing、unicodedata；依赖 title_cache.py 的 atomic_write_json、file_lock、quarantine_corrupt_file
+[INPUT]: 依赖 Python 标准库 dataclasses、datetime、hashlib、json、pathlib、re、typing、unicodedata；依赖 title_cache.py 的 atomic_write_json、file_lock、quarantine_corrupt_file、merge_title_mapping_dicts
 [OUTPUT]: 导出 OverlapStatus、CursorDiffResult、StagedCursorUpdate、MessageCursorStore、compute_message_base_hash
-[POS]: p0_guard 的确定性增量游标存储层，提供跨进程文件锁、损坏隔离、显式滑窗缺口/歧义上报与后置原子提交
+[POS]: p0_guard 的确定性增量游标存储层，含跨进程 flock 逐键合并、坏 UTF-8/JSON 去重隔离、周期性重复窗口缺口检测与后置原子提交
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
 from __future__ import annotations
@@ -15,9 +15,20 @@ import re
 from typing import Any, Literal, Mapping, Sequence
 import unicodedata
 
-from .title_cache import atomic_write_json, file_lock, quarantine_corrupt_file
+from .title_cache import (
+    atomic_write_json,
+    file_lock,
+    merge_title_mapping_dicts,
+    quarantine_corrupt_file,
+)
 
-OverlapStatus = Literal["initial", "aligned", "no_overlap_gap", "ambiguous_identical_window"]
+OverlapStatus = Literal[
+    "initial",
+    "aligned",
+    "no_overlap_gap",
+    "ambiguous_identical_window",
+    "ambiguous_periodic_window",
+]
 _WS_RE = re.compile(r"\s+")
 
 
@@ -100,11 +111,9 @@ class StagedCursorUpdate:
 
 class MessageCursorStore:
     """
-    Per-chat deterministic cursor & bounded sliding-window store with:
-    - Cross-process `fcntl.flock` mutual exclusion + atomic parent-dir fsync writes
-    - Corrupt JSON schema detection & quarantine (never silently wipes to empty)
-    - Explicit `overlap_status` & `possible_gap` reporting
-    - Two-phase `stage_diff` -> `commit_staged` so failed batches never advance cursors
+    Per-chat deterministic cursor & bounded sliding-window store with cross-process
+    `flock` per-key merging, corrupt UTF-8/JSON quarantine, periodic-window ambiguity
+    reporting, and two-phase `stage_diff` -> `commit_staged`.
     """
 
     SCHEMA_VERSION = 1
@@ -114,6 +123,7 @@ class MessageCursorStore:
         state_file: Path | str | None = None,
         *,
         max_window_size: int = 500,
+        dry_run: bool = False,
     ) -> None:
         if max_window_size < 1:
             raise ValueError("max_window_size must be >= 1")
@@ -125,7 +135,7 @@ class MessageCursorStore:
             "chats": {},
         }
         if self._path is not None and self._path.exists():
-            self.load()
+            self.load(dry_run=dry_run)
 
     @property
     def path(self) -> Path | None:
@@ -161,22 +171,22 @@ class MessageCursorStore:
             out["title_cache"] = dict(loaded["title_cache"])
         return out
 
-    def load(self) -> None:
+    def load(self, *, dry_run: bool = False) -> None:
         if self._path is None or not self._path.exists():
             return
         with file_lock(self._path):
-            self._load_unlocked()
+            self._load_unlocked(dry_run=dry_run)
 
-    def _load_unlocked(self) -> None:
+    def _load_unlocked(self, *, dry_run: bool = False) -> None:
         assert self._path is not None
         try:
             loaded = json.loads(self._path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise quarantine_corrupt_file(self._path, str(exc)) from exc
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise quarantine_corrupt_file(self._path, str(exc), dry_run=dry_run) from exc
         try:
             self._state = self._validate_state_schema(loaded)
         except (TypeError, ValueError) as exc:
-            raise quarantine_corrupt_file(self._path, str(exc)) from exc
+            raise quarantine_corrupt_file(self._path, str(exc), dry_run=dry_run) from exc
 
     def get_embedded_title_cache(self) -> dict[str, Any]:
         raw = self._state.get("title_cache")
@@ -184,13 +194,17 @@ class MessageCursorStore:
 
     def set_embedded_title_cache(self, mappings: dict[str, Any], *, save: bool = True) -> None:
         if not save or self._path is None:
-            self._state["title_cache"] = dict(mappings)
+            self._state["title_cache"] = merge_title_mapping_dicts(
+                self.get_embedded_title_cache(), mappings
+            )
             self._state["updated_at"] = _utc_now_iso()
             return
         with file_lock(self._path):
             if self._path.exists():
                 self._load_unlocked()
-            self._state["title_cache"] = dict(mappings)
+            self._state["title_cache"] = merge_title_mapping_dicts(
+                self.get_embedded_title_cache(), mappings
+            )
             self._state["schema_version"] = self.SCHEMA_VERSION
             self._state["updated_at"] = _utc_now_iso()
             atomic_write_json(self._path, self._state)
@@ -219,11 +233,7 @@ class MessageCursorStore:
         upstream_has_more: bool = False,
         next_offset: int | None = None,
     ) -> tuple[CursorDiffResult, StagedCursorUpdate | None]:
-        """
-        Compute incremental diff without mutating persisted state on disk.
-        Returns `(diff_result, staged_update)` so callers can commit atomically after
-        all downstream processing (e.g. attachments) completes.
-        """
+        """Compute incremental diff without mutating disk state."""
         existing_window = self.get_chat_window(chat_key)
         if not messages:
             return (
@@ -280,20 +290,24 @@ class MessageCursorStore:
         overlap_status: OverlapStatus
         possible_gap = False
 
+        distinct_time_buckets = {item[2] for item in batch_items if item[2]}
+        has_unique_id = all(bool(item[0].get("message_id")) for item in batch_items)
+
         if not existing_window:
             overlap_status = "initial"
             possible_gap = bool(upstream_has_more)
         elif overlap_len > 0:
-            # Flag ambiguity when the entire batch consists of identical repeated tokens
-            # matching the entire tail (e.g. 2x "收到" when a 3rd identical "收到" pushed out the 1st).
-            if (
-                overlap_len == len(curr_base_hashes)
-                and len(set(curr_base_hashes)) == 1
-                and len(curr_base_hashes) >= 2
-                and upstream_has_more
-            ):
-                overlap_status = "ambiguous_identical_window"
-                possible_gap = True
+            if overlap_len == len(curr_base_hashes) and upstream_has_more and not has_unique_id:
+                if len(set(curr_base_hashes)) == 1 and len(curr_base_hashes) >= 2:
+                    overlap_status = "ambiguous_identical_window"
+                    possible_gap = True
+                elif len(distinct_time_buckets) <= 1:
+                    # P1-6: Full-window match without unique timestamps/IDs when has_more=True
+                    # cannot distinguish unchanged history from an exact periodic rollover (e.g. A,B -> A,B).
+                    overlap_status = "ambiguous_periodic_window"
+                    possible_gap = True
+                else:
+                    overlap_status = "aligned"
             else:
                 overlap_status = "aligned"
         else:
@@ -372,7 +386,7 @@ class MessageCursorStore:
         *,
         embedded_title_cache: dict[str, Any] | None = None,
     ) -> None:
-        """Atomically apply staged updates under cross-process `flock` (merging latest disk state)."""
+        """Atomically apply staged updates under cross-process `flock` with per-key merge."""
         if not updates and embedded_title_cache is None:
             return
         with file_lock(self._path):
@@ -400,9 +414,9 @@ class MessageCursorStore:
                     "last_message_time": upd.last_message_time or prev_last_time,
                 }
             if embedded_title_cache is not None:
-                merged_tc = dict(self._state.get("title_cache") or {})
-                merged_tc.update(embedded_title_cache)
-                self._state["title_cache"] = merged_tc
+                self._state["title_cache"] = merge_title_mapping_dicts(
+                    self.get_embedded_title_cache(), embedded_title_cache
+                )
             self._state["schema_version"] = self.SCHEMA_VERSION
             self._state["updated_at"] = now_iso
             if self._path is not None:

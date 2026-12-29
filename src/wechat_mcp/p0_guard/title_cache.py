@@ -1,7 +1,7 @@
 """
-[INPUT]: 依赖 Python 标准库 contextlib、dataclasses、datetime、difflib、fcntl、json、os、pathlib、shutil、tempfile、typing；依赖 allowlist.py 的 normalize_chat_name
-[OUTPUT]: 导出 CorruptStateError、TitleMappingEntry、TitleMappingCache、atomic_write_json、file_lock、quarantine_corrupt_file
-[POS]: p0_guard 的原子落盘、跨进程文件锁、损坏隔离与截断名↔完整 Header 映射缓存层
+[INPUT]: 依赖 Python 标准库 contextlib、dataclasses、datetime、difflib、fcntl、hashlib、json、os、pathlib、shutil、tempfile、typing；依赖 allowlist.py 的 normalize_chat_name
+[OUTPUT]: 导出 CorruptStateError、TitleMappingEntry、TitleMappingCache、atomic_write_json、file_lock、quarantine_corrupt_file、merge_title_mapping_dicts
+[POS]: p0_guard 的原子落盘、跨进程文件锁、按内容哈希去重损坏隔离、逐键并发合并（歧义单调不退）与标题映射缓存层
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
 from __future__ import annotations
@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -36,10 +37,6 @@ class CorruptStateError(RuntimeError):
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _utc_compact_ts() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
 @contextmanager
@@ -105,15 +102,32 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
                 pass
 
 
-def quarantine_corrupt_file(path: Path, reason: str) -> CorruptStateError:
-    """Copy a corrupt state file to `<file>.corrupt.<ts>` and return `CorruptStateError`."""
+def quarantine_corrupt_file(
+    path: Path, reason: str, *, dry_run: bool = False
+) -> CorruptStateError:
+    """
+    Create a content-hash deduplicated backup `<file>.corrupt.<sha8>` (skipped under
+    `dry_run=True` so dry-run never mutates disk) and return `CorruptStateError`.
+    """
     target = Path(path).expanduser()
-    quarantine_path = target.parent / f"{target.name}.corrupt.{_utc_compact_ts()}"
+    if dry_run:
+        return CorruptStateError(
+            f"Corrupt state file {target}: {reason} (dry_run: no backup written)",
+            path=target,
+            quarantine_path=None,
+        )
+    quarantine_path: Path | None = None
     try:
         if target.exists():
-            shutil.copy2(target, quarantine_path)
+            raw_bytes = target.read_bytes()
+            sha8 = hashlib.sha256(raw_bytes).hexdigest()[:8]
+            candidate = target.parent / f"{target.name}.corrupt.{sha8}"
+            if not candidate.exists():
+                shutil.copy2(target, candidate)
+                _fsync_directory(target.parent)
+            quarantine_path = candidate
     except OSError:
-        quarantine_path = None  # type: ignore[assignment]
+        quarantine_path = None
     return CorruptStateError(
         f"Corrupt state file {target}: {reason} (backup: {quarantine_path})",
         path=target,
@@ -135,6 +149,63 @@ def _title_compatibility(sidebar_title: str, full_header: str) -> float:
     prefix_slice = norm_hdr[: len(norm_sb)]
     ratio = SequenceMatcher(None, norm_sb, prefix_slice if was_trunc else norm_hdr).ratio()
     return round(ratio, 4)
+
+
+def merge_title_mapping_dicts(
+    disk_mappings: dict[str, Any], incoming_mappings: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    """
+    Per-key merge for concurrent writers (P1-8): preserves all keys added by other
+    writers and guarantees `ambiguous` is monotone (never reverts from True to False).
+    """
+    merged: dict[str, dict[str, Any]] = {
+        k: dict(v) for k, v in disk_mappings.items() if isinstance(k, str) and isinstance(v, dict)
+    }
+    for key, inc_raw in incoming_mappings.items():
+        if not isinstance(key, str) or not isinstance(inc_raw, dict):
+            continue
+        inc = dict(inc_raw)
+        existing = merged.get(key)
+        if existing is None:
+            merged[key] = inc
+            continue
+
+        ex_hdr = str(existing.get("full_header") or "")
+        in_hdr = str(inc.get("full_header") or "")
+        ex_norm, _ = normalize_chat_name(ex_hdr)
+        in_norm, _ = normalize_chat_name(in_hdr)
+        ex_amb = bool(existing.get("ambiguous", False))
+        in_amb = bool(inc.get("ambiguous", False))
+        conflicts = list(existing.get("conflict_headers") or [])
+        for ch in inc.get("conflict_headers") or []:
+            if ch not in conflicts:
+                conflicts.append(ch)
+
+        if ex_norm and in_norm and ex_norm != in_norm:
+            if in_hdr and in_hdr not in conflicts:
+                conflicts.append(in_hdr)
+            merged[key] = {
+                **existing,
+                "ambiguous": True,
+                "confidence": min(float(existing.get("confidence", 0.35)), 0.35),
+                "conflict_headers": conflicts,
+                "updated_at": str(inc.get("updated_at") or existing.get("updated_at") or _utc_now_iso()),
+            }
+        else:
+            merged[key] = {
+                **existing,
+                "canonical_name": str(inc.get("canonical_name") or existing.get("canonical_name") or ex_hdr),
+                "confidence": (
+                    min(float(existing.get("confidence", 0.35)), 0.35)
+                    if (ex_amb or in_amb)
+                    else max(float(existing.get("confidence", 0.0)), float(inc.get("confidence", 0.0)))
+                ),
+                "hits": max(int(existing.get("hits", 1)), int(inc.get("hits", 1))),
+                "ambiguous": ex_amb or in_amb,
+                "conflict_headers": conflicts,
+                "updated_at": str(inc.get("updated_at") or existing.get("updated_at") or _utc_now_iso()),
+            }
+    return merged
 
 
 @dataclass(frozen=True)
@@ -182,12 +253,7 @@ class TitleMappingEntry:
 
 
 class TitleMappingCache:
-    """
-    Persistent mapping cache for `normalized_sidebar_title -> (full_header, canonical_name)`.
-
-    Only stores authorized chats; protects against misclicks, full-header collisions,
-    concurrent cross-process writes (`flock`), and corrupt state files.
-    """
+    """Persistent mapping cache with cross-process flock per-key merge and corrupt quarantine."""
 
     SCHEMA_VERSION = 1
 
@@ -197,63 +263,80 @@ class TitleMappingCache:
         *,
         min_learn_similarity: float = 0.55,
         min_lookup_confidence: float = 0.70,
+        dry_run: bool = False,
     ) -> None:
         self._path: Path | None = Path(cache_file).expanduser() if cache_file else None
         self._min_learn_similarity = float(min_learn_similarity)
         self._min_lookup_confidence = float(min_lookup_confidence)
         self._entries: dict[str, TitleMappingEntry] = {}
         if self._path is not None and self._path.exists():
-            self.load()
+            self.load(dry_run=dry_run)
 
     @property
     def path(self) -> Path | None:
         return self._path
 
-    def load(self) -> None:
+    def load(self, *, dry_run: bool = False) -> None:
         if self._path is None or not self._path.exists():
             return
         with file_lock(self._path):
-            self._load_unlocked()
+            self._load_unlocked(dry_run=dry_run)
 
-    def _load_unlocked(self) -> None:
+    def _load_unlocked(self, *, dry_run: bool = False) -> dict[str, Any]:
         assert self._path is not None
         try:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise quarantine_corrupt_file(self._path, str(exc)) from exc
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise quarantine_corrupt_file(self._path, str(exc), dry_run=dry_run) from exc
         if not isinstance(raw, dict) or not isinstance(raw.get("mappings"), dict):
-            raise quarantine_corrupt_file(self._path, "expected object with 'mappings' dict")
+            raise quarantine_corrupt_file(
+                self._path, "expected object with 'mappings' dict", dry_run=dry_run
+            )
         try:
             self.load_from_dict(raw["mappings"])
         except (TypeError, ValueError) as exc:
-            raise quarantine_corrupt_file(self._path, str(exc)) from exc
+            raise quarantine_corrupt_file(self._path, str(exc), dry_run=dry_run) from exc
+        return dict(raw["mappings"])
 
     def load_from_dict(self, mappings: dict[str, Any]) -> None:
         if not isinstance(mappings, dict):
             raise ValueError("title_cache mappings must be a dict")
-        loaded: dict[str, TitleMappingEntry] = {}
-        for key, item in mappings.items():
-            if not isinstance(key, str) or not isinstance(item, dict):
-                raise ValueError(f"Invalid title_cache entry for key {key!r}")
-            loaded[key] = TitleMappingEntry.from_dict(key, item)
-        self._entries = loaded
+        self._entries = {
+            key: TitleMappingEntry.from_dict(key, item)
+            for key, item in mappings.items()
+            if isinstance(key, str) and isinstance(item, dict)
+        }
+        if len(self._entries) != len(mappings):
+            raise ValueError("Invalid non-dict entry inside title_cache mappings")
 
     def to_dict(self) -> dict[str, dict[str, Any]]:
         return {k: v.to_dict() for k, v in sorted(self._entries.items())}
 
-    def save(self) -> None:
+    def commit_entries(self, pending: dict[str, dict[str, Any]]) -> None:
+        """Per-key flock merge of `pending` entries onto latest disk content (P1-8)."""
+        if not pending:
+            return
         if self._path is None:
+            merged = merge_title_mapping_dicts(self.to_dict(), pending)
+            self.load_from_dict(merged)
             return
         with file_lock(self._path):
+            disk_mappings = self._load_unlocked() if self._path.exists() else {}
+            merged = merge_title_mapping_dicts(disk_mappings, pending)
+            self.load_from_dict(merged)
             payload = {
                 "schema_version": self.SCHEMA_VERSION,
                 "updated_at": _utc_now_iso(),
-                "mappings": self.to_dict(),
+                "mappings": merged,
             }
             atomic_write_json(self._path, payload)
 
+    def save(self) -> None:
+        if self._path is None:
+            return
+        self.commit_entries(self.to_dict())
+
     def lookup(self, sidebar_title: str | None) -> TitleMappingEntry | None:
-        """Return an unambiguous, high-confidence mapping for `sidebar_title`, else None."""
         if not isinstance(sidebar_title, str) or not sidebar_title.strip():
             return None
         key, _ = normalize_chat_name(sidebar_title)
@@ -269,10 +352,6 @@ class TitleMappingCache:
         return self._entries.get(key) if key else None
 
     def check_conflict(self, sidebar_title: str, full_header: str) -> tuple[bool, str | None]:
-        """
-        Check whether `(sidebar_title, full_header)` is already ambiguous, collides
-        with a previously cached distinct full Header, or is unrelated (possible misclick).
-        """
         key, _ = normalize_chat_name(sidebar_title)
         norm_hdr, _ = normalize_chat_name(full_header)
         if not key or not norm_hdr:
@@ -330,7 +409,7 @@ class TitleMappingCache:
             if not dry_run:
                 self._entries[key] = entry
                 if persist:
-                    self.save()
+                    self.commit_entries({key: entry.to_dict()})
             return {"status": "learned", "entry": entry.to_dict()}
 
         existing_norm_hdr, _ = normalize_chat_name(existing.full_header)
@@ -349,7 +428,7 @@ class TitleMappingCache:
             if not dry_run:
                 self._entries[key] = updated
                 if persist:
-                    self.save()
+                    self.commit_entries({key: updated.to_dict()})
             return {"status": "confirmed", "entry": updated.to_dict()}
 
         conflicts = list(existing.conflict_headers)
@@ -368,7 +447,7 @@ class TitleMappingCache:
         if not dry_run:
             self._entries[key] = flagged
             if persist:
-                self.save()
+                self.commit_entries({key: flagged.to_dict()})
         return {
             "status": "conflict_ambiguous",
             "reason": "distinct_full_header_collision",

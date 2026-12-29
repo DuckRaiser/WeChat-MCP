@@ -1,7 +1,7 @@
 """
 [INPUT]: 依赖 Python 标准库 json、typing
 [OUTPUT]: 导出 parse_simple_yaml、parse_strict_json
-[POS]: p0_guard 的单一语义严格 JSON/YAML 解析器，拒绝重复键、未消费尾部、Tab 缩进与歧义标量，供 config.py 调用
+[POS]: p0_guard 的单一语义严格 JSON/YAML 解析器，拒绝单引号尾随垃圾、内联数组空元素、重复键、Tab 缩进与未消费尾部
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
 from __future__ import annotations
@@ -46,10 +46,7 @@ def _strip_yaml_comment(line: str) -> str:
 
 
 def _split_mapping_kv(content: str) -> tuple[str, str] | None:
-    """
-    Split a YAML mapping line on `:` only when `:` is outside quotes and followed
-    by whitespace or end-of-line (so unquoted `A:B` or URLs are treated as scalars).
-    """
+    """Split a YAML mapping line on `:` only outside quotes when followed by whitespace/EOL."""
     in_single = False
     in_double = False
     escaped = False
@@ -71,36 +68,79 @@ def _split_mapping_kv(content: str) -> tuple[str, str] | None:
     return None
 
 
+def _parse_single_quoted_scalar(s: str) -> str:
+    """Strictly parse a YAML single-quoted scalar, rejecting any trailing garbage."""
+    if not s.startswith("'") or len(s) < 2:
+        raise ValueError(f"Invalid single-quoted YAML scalar: {s!r}")
+    out: list[str] = []
+    idx = 1
+    n = len(s)
+    closed = False
+    while idx < n:
+        ch = s[idx]
+        if ch == "'":
+            if idx + 1 < n and s[idx + 1] == "'":
+                out.append("'")
+                idx += 2
+                continue
+            closed = True
+            idx += 1
+            break
+        out.append(ch)
+        idx += 1
+    if not closed:
+        raise ValueError(f"Unterminated single-quoted YAML scalar: {s!r}")
+    if idx != n:
+        raise ValueError(
+            f"Unexpected trailing characters after single-quoted YAML scalar: {s!r}"
+        )
+    return "".join(out)
+
+
 def _split_inline_list(inner: str) -> list[str]:
     parts: list[str] = []
     buf: list[str] = []
     in_s = False
     in_d = False
     escaped = False
-    for ch in inner:
+    idx = 0
+    n = len(inner)
+    while idx < n:
+        ch = inner[idx]
         if escaped:
             buf.append(ch)
             escaped = False
+            idx += 1
             continue
         if ch == "\\" and in_d:
             buf.append(ch)
             escaped = True
+            idx += 1
             continue
         if ch == "'" and not in_d:
+            if in_s and idx + 1 < n and inner[idx + 1] == "'":
+                buf.append("''")
+                idx += 2
+                continue
             in_s = not in_s
             buf.append(ch)
-        elif ch == '"' and not in_s:
+            idx += 1
+            continue
+        if ch == '"' and not in_s:
             in_d = not in_d
             buf.append(ch)
-        elif ch == "," and not in_s and not in_d:
+            idx += 1
+            continue
+        if ch == "," and not in_s and not in_d:
             parts.append("".join(buf))
             buf = []
-        else:
-            buf.append(ch)
-    if in_s or in_d:
+            idx += 1
+            continue
+        buf.append(ch)
+        idx += 1
+    if in_s or in_d or escaped:
         raise ValueError(f"Unterminated quote in inline YAML list: [{inner}]")
-    if buf:
-        parts.append("".join(buf))
+    parts.append("".join(buf))
     return parts
 
 
@@ -111,18 +151,28 @@ def _parse_yaml_scalar(token: str) -> Any:
     if s.startswith('"'):
         if len(s) < 2 or not s.endswith('"'):
             raise ValueError(f"Unterminated double-quoted YAML scalar: {s!r}")
-        return json.loads(s)
+        try:
+            decoded, end_idx = json.JSONDecoder().raw_decode(s)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid double-quoted YAML scalar {s!r}: {exc}") from exc
+        if end_idx != len(s):
+            raise ValueError(f"Unexpected trailing characters after double-quoted scalar: {s!r}")
+        return decoded
     if s.startswith("'"):
-        if len(s) < 2 or not s.endswith("'"):
-            raise ValueError(f"Unterminated single-quoted YAML scalar: {s!r}")
-        return s[1:-1].replace("''", "'")
+        return _parse_single_quoted_scalar(s)
     if s.startswith("["):
         if not s.endswith("]"):
             raise ValueError(f"Unterminated inline YAML list: {s!r}")
         inner = s[1:-1].strip()
         if not inner:
             return []
-        return [_parse_yaml_scalar(p) for p in _split_inline_list(inner) if p.strip()]
+        raw_parts = _split_inline_list(inner)
+        parsed_items: list[Any] = []
+        for piece in raw_parts:
+            if not piece.strip():
+                raise ValueError(f"Empty element not allowed in inline YAML list: [{inner}]")
+            parsed_items.append(_parse_yaml_scalar(piece))
+        return parsed_items
     low = s.casefold()
     if low == "true":
         return True
@@ -145,13 +195,7 @@ def _is_seq_line(content: str) -> bool:
 
 
 def parse_simple_yaml(text: str) -> Any:
-    """
-    Single-semantic strict parser for chat policy YAML files.
-
-    Supports mappings, indented and same-indent sequences, inline lists with escaped
-    quotes, quoted/unquoted scalars, and `#` comments. Rejects tabs in indentation,
-    duplicate mapping keys, malformed quotes, and unconsumed trailing lines.
-    """
+    """Single-semantic strict parser for chat policy YAML files."""
     raw_lines: list[tuple[int, str]] = []
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         cleaned = _strip_yaml_comment(raw_line).rstrip()

@@ -1,7 +1,7 @@
 """
 [INPUT]: 依赖 Python 标准库 dataclasses、re、typing、unicodedata
-[OUTPUT]: 导出 PolicyMode、ChatRule、AllowlistMatch、PolicyDecision、ChatAllowlist、ChatPolicy、normalize_chat_name、min_prefix_len
-[POS]: p0_guard 的双模式会话名单门禁引擎，执行严格非截断精确 Header 否决权、中英内置别名等价及严格字段白名单防泄露过滤
+[OUTPUT]: 导出 PolicyMode、ChatRule、AllowlistMatch、PolicyDecision、ChatAllowlist、ChatPolicy、normalize_chat_name、min_prefix_len、are_builtin_equivalent_names
+[POS]: p0_guard 的双模式会话名单门禁引擎，执行跨索引冲突校验、严格非截断精确 Header 否决权、中英内置别名等价及严格字段白名单防泄露过滤
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
 from __future__ import annotations
@@ -96,13 +96,29 @@ def _expand_builtin_aliases(name: str) -> tuple[str, ...]:
     return ()
 
 
+def are_builtin_equivalent_names(a: str, b: str) -> bool:
+    """Return True when two non-truncated chat names belong to the same builtin alias group."""
+    na, ta = normalize_chat_name(a)
+    nb, tb = normalize_chat_name(b)
+    if not na or not nb or ta or tb:
+        return False
+    if na == nb:
+        return True
+    for group in _BUILTIN_ALIAS_GROUPS:
+        norms = {normalize_chat_name(item)[0] for item in group}
+        if na in norms and nb in norms:
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class ChatRule:
-    """Validated chat rule supporting canonical name, OCR aliases, and prefixes."""
+    """Validated chat rule supporting canonical name, OCR aliases, prefixes, and optional per-chat subdir."""
 
     canonical_name: str
     aliases: tuple[str, ...] = ()
     prefix_matches: tuple[str, ...] = ()
+    files_subdir: str | None = None
 
     def __post_init__(self) -> None:
         canonical = self.canonical_name.strip() if isinstance(self.canonical_name, str) else ""
@@ -126,9 +142,23 @@ class ChatRule:
                     f"prefix_matches entry {prefix!r} in ChatRule({canonical!r}) is empty or too short"
                 )
             cleaned_prefixes.append(prefix.strip())
+        cleaned_subdir: str | None = None
+        if self.files_subdir is not None:
+            if not isinstance(self.files_subdir, str) or not self.files_subdir.strip():
+                raise ValueError(f"Invalid files_subdir {self.files_subdir!r} in ChatRule({canonical!r})")
+            sub = self.files_subdir.strip()
+            parts = sub.replace("\\", "/").split("/")
+            if sub.startswith("/") or sub.startswith("\\") or "\x00" in sub or any(
+                p in ("", ".", "..") for p in parts
+            ):
+                raise ValueError(
+                    f"files_subdir must be a safe relative path without '..': {self.files_subdir!r}"
+                )
+            cleaned_subdir = "/".join(parts)
         object.__setattr__(self, "canonical_name", canonical)
         object.__setattr__(self, "aliases", tuple(cleaned_aliases))
         object.__setattr__(self, "prefix_matches", tuple(cleaned_prefixes))
+        object.__setattr__(self, "files_subdir", cleaned_subdir)
 
 
 @dataclass(frozen=True)
@@ -206,6 +236,23 @@ class _RuleMatcher:
                 self._prefix_entries.append((norm_prefix, rule, prefix))
 
         self._prefix_entries.sort(key=lambda item: len(item[0]), reverse=True)
+
+        # P1-5: Cross-index conflict validation — reject any normalized name that maps to
+        # two distinct rules across canonical_name and aliases (prevents silent shadowing).
+        for norm_key, canon_hits in self._canonical_index.items():
+            owners = {r.canonical_name for r, _ in canon_hits}
+            for r, _ in self._alias_index.get(norm_key, ()):
+                owners.add(r.canonical_name)
+            if len(owners) > 1:
+                raise ValueError(
+                    f"Conflicting chat rule index for {norm_key!r}: maps to multiple rules {sorted(owners)}"
+                )
+        for norm_key, alias_hits in self._alias_index.items():
+            owners = {r.canonical_name for r, _ in alias_hits}
+            if len(owners) > 1:
+                raise ValueError(
+                    f"Conflicting chat alias {norm_key!r}: maps to multiple rules {sorted(owners)}"
+                )
 
     @staticmethod
     def _pick_unique(
@@ -353,6 +400,13 @@ class ChatAllowlist:
     @property
     def excluded_canonical_names(self) -> tuple[str, ...]:
         return tuple(rule.canonical_name for rule in self._deny_matcher.rules)
+
+    def rule_for_canonical(self, canonical_name: str) -> ChatRule | None:
+        target = normalize_chat_name(canonical_name)[0]
+        for rule in self._allow_matcher.rules:
+            if normalize_chat_name(rule.canonical_name)[0] == target:
+                return rule
+        return None
 
     def __len__(self) -> int:
         return len(self._deny_matcher.rules if self._mode == "denylist" else self._allow_matcher.rules)

@@ -1,21 +1,23 @@
-module: src/wechat_mcp/p0_guard/
+module: p0_guard/
 level: L2
-parent: ../../../AGENTS.md
+parent: ../CLAUDE.md
 members:
-  __init__.py: 子包唯一聚合出口，重导出配置、名单策略、单例 GUI 锁、物理只读挂载、两阶段巡检雷达、游标、标题缓存与附件取件符号
-  __main__.py: 模块直接执行入口，转发至 cli.main 支持 `python -m wechat_mcp.p0_guard`
-  allowlist.py: 双模式会话门禁引擎（allowlist/denylist），强制非截断精确 Header 否决权、中英内置别名等价与严格字段白名单防泄露过滤
-  attachment_scanner.py: 纯本地只读附件扫盘与评分器，采用 dir_fd + O_NOFOLLOW 安全打开、流式 scandir 预算、取消检查与年月目录优先
-  attachments.py: 本地明文附件三层阶梯取件管线，默认有界时间窗拒旧同名文件、透传 scan_truncated、统一 deadline 与共享冷却
-  cli.py: CLI 参数装配、mcp_server.py 极简挂载钩子、支持混合 env+CLI 的延迟校验自动挂载与跨进程 GUI 锁保护的一次性 CLI
-  compat_executor.py: compat 只读模式执行器与客户端限额校验器，严禁 Cmd+F 全局搜并在单一 GUI 锁内先验新鲜完整 Header 再读正文/资料
-  config.py: 严格单语义配置加载层，逐源校验 mode、透传 allow_empty_denylist、锁死服务端消息/切群配额与路径隔离
-  cursor_store.py: 确定性消息指纹游标存储层，含跨进程 flock 逐键合并、坏 UTF-8/JSON 去重隔离、周期性重复窗口缺口检测与后置原子提交
-  gui_lock.py: 全局唯一进程内 GUI 锁单例与跨进程 flock 互斥注册中心，消灭 `__main__` 双锁并严格 fail-closed
-  pinned_radar.py: 两阶段红点巡检编排引擎，锁内加载状态、页>=2 异常报错不提交、冲突分支零副作用写盘与完整非截断 Header 绝对否决
-  radar_adapter.py: 两阶段 GUI 边界协议与对齐上游真实 `_RowAvatarGeometry(present/av_top/av_right)`、唯一重定位及锁屏/黑帧分离的生产适配层
-  red_dot_detector.py: 纯 Pillow RGB/HSV 连通域角标检测（支持 1x/2x 与亮暗模式、严格外沿突出规则零头像红噪误报）及黑帧判定
-  server_guard.py: MCPServer 双重防线挂载层，执行 strict/compat 只读画像、compat 零 Cmd+F 读前鉴权、唯一 GUI 锁接入与会话绑定文件检索
-  title_cache.py: 原子落盘（含父目录 fsync）、跨进程 flock 逐键合并（歧义单调不退）、按内容哈希去重损坏隔离与标题映射缓存
-  yaml_loader.py: 单一语义严格 JSON/YAML 解析器，拒绝单引号尾随垃圾、内联数组空元素、重复键、Tab 缩进与未消费尾部
+  __init__.py: p0_guard 独立外挂子包公共出口，聚合配置、名单策略、全局跨进程 GUI 锁、MCP 守卫、巡检雷达与三层附件归属 API
+  __main__.py: 支持 `python -m wechat_mcp.p0_guard` 独立命令行运行入口
+  allowlist.py: 双模式名单门禁引擎，加载期跨索引冲突校验，强制非截断精确 Header 否决权与字段白名单防泄露过滤
+  anchored_fs.py: 固定根目录 dir_fd 的只读文件系统原语层，提供 O_NOFOLLOW 沿树遍历、双 fstat 哈希与按群相对子目录解析
+  attachment_guard.py: MCP 与 CLI 统一的本地附件会话归属守卫，强制 shared 根 verified_card_id 校验、per-chat 子目录隔离与时间窗上限
+  attachment_scanner.py: 本地明文附件线索解析、评分与纯本地只读扫描器，执行超窗硬过滤与超时截断显式上报
+  attachments.py: 本地明文附件三层阶梯取件（L1/L2/L3）管线，执行端到端 AnchoredRoot dir_fd 扫盘与不完整扫描/基线 L3 降级
+  cli.py: 命令行参数、延迟校验环境变量挂载工厂及共用全局跨进程 GUI 互斥锁与附件归属守卫的一次性 CLI 入口
+  compat_executor.py: compat 只读模式执行器与客户端限额校验器，工作线程离循环执行、零 Cmd+F、严拒截断请求与 get_chat_info 二次身份核验
+  config.py: 严格单语义配置加载层，逐源校验 mode 与 allow_empty_denylist 透传、有限数与 offset/附件布局硬约束
+  cursor_store.py: 增量消息游标与已核验文件卡存储层，持久化并按 message_id 对齐、跨进程 flock 逐键合并与坏文件去重隔离
+  gui_lock.py: 全局唯一进程内+跨进程 GUI 互斥锁中心，独立于 state_file、同线程可重入计数与非阻塞可取消 flock 轮询
+  pinned_radar.py: 两阶段红点巡检编排引擎，默认挂载全局跨进程 GUI 互斥锁、登记已核验文件卡凭证、页>=2 显式报错不提交与后置原子提交
+  radar_adapter.py: 生产级上游适配器，读取上游真实头像字段、稳健置顶区分、实时点击前唯一重定位与 OS 锁屏/黑屏区分
+  red_dot_detector.py: 侧边栏红点/数字角标视觉检测器，结合真实头像矩形外沿判定过滤头像内嵌红圆并支持亮暗模式及 1x/2x
+  server_guard.py: MCPServer 双重防线挂载层，strict/compat 裁剪、compat 离事件循环调度、全局 GUI 锁串行与统一结构化错误
+  title_cache.py: 截断侧边栏名与完整 Header 映射缓存，提供跨进程 flock 逐键合并、单调 ambiguous 标志与坏 UTF-8 去重隔离
+  yaml_loader.py: 严格单语义 JSON/YAML 解析器，拒绝单引号尾随垃圾、空内联数组项、重复键、Tab 缩进与未消费尾部
 protocol: 变更时更新此头部，然后检查 CLAUDE.md

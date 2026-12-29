@@ -1,12 +1,11 @@
 """
-[INPUT]: 依赖 Python 标准库 contextlib、pathlib、random、time、typing；依赖 allowlist.py、attachments.py、cursor_store.py、radar_adapter.py、red_dot_detector.py、title_cache.py
+[INPUT]: 依赖 Python 标准库 pathlib、random、time、typing；依赖 allowlist.py、attachments.py、cursor_store.py、gui_lock.py、radar_adapter.py、red_dot_detector.py、title_cache.py
 [OUTPUT]: 导出 PinnedWhitelistRadar 并重导出 radar_adapter 全部契约类型
-[POS]: p0_guard 的两阶段红点巡检编排引擎，锁内加载状态、页>=2 异常显式报错不提交、冲突分支零副作用写盘、完整非截断 Header 绝对否决与后置原子提交
+[POS]: p0_guard 的两阶段红点巡检编排引擎，默认挂载全局跨进程 GUI 互斥锁、锁内加载状态、登记已核验文件卡凭证、页>=2 异常显式报错不提交与后置原子提交
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
 from __future__ import annotations
 
-from contextlib import nullcontext
 from pathlib import Path
 import random
 import time
@@ -15,6 +14,7 @@ from typing import Any, Callable, ContextManager, Sequence
 from .allowlist import ChatAllowlist, normalize_chat_name
 from .attachments import AttachmentRetriever
 from .cursor_store import MessageCursorStore, StagedCursorUpdate
+from .gui_lock import get_default_gui_lock_factory
 from .radar_adapter import (
     FrameErrorKind,
     MessagePageSnapshot,
@@ -105,8 +105,13 @@ class PinnedWhitelistRadar:
         self._max_delay = float(max_action_delay_sec)
         self._sleep = sleep_fn
         self._rng = rng if rng is not None else random.Random()
-        self._gui_lock_factory = gui_lock_factory or nullcontext
         self._check_cancelled = check_cancelled_fn or (lambda: None)
+        # P0-1: Always default to the real combined in-process + cross-process GUI mutex (never nullcontext!).
+        self._gui_lock_factory = (
+            gui_lock_factory
+            if gui_lock_factory is not None
+            else get_default_gui_lock_factory(check_cancelled=self._check_cancelled)
+        )
 
     def _open_stores_locked(
         self, *, dry_run: bool
@@ -218,6 +223,7 @@ class PinnedWhitelistRadar:
         clicked_chats: list[str] = []
         staged_cursor_updates: list[StagedCursorUpdate] = []
         staged_title_updates: dict[str, dict[str, Any]] = {}
+        staged_verified_cards: dict[str, dict[str, Any]] = {}
 
         denied_after_header_count = 0
         ambiguous_skipped_count = 0
@@ -411,11 +417,16 @@ class PinnedWhitelistRadar:
                 if staged is not None:
                     staged_cursor_updates.append(staged)
 
-                attachments = (
-                    self._attachments.retrieve_for_messages(diff.new_messages, dry_run=dry_run)
-                    if self._attachments is not None and diff.new_messages
-                    else []
-                )
+                if self._attachments is not None and diff.new_messages:
+                    attachments, chat_cards = self._attachments.retrieve_for_messages_with_cards(
+                        diff.new_messages,
+                        canonical_chat=canonical_key,
+                        dry_run=dry_run,
+                    )
+                    if chat_cards:
+                        staged_verified_cards.update(chat_cards)
+                else:
+                    attachments = []
                 chats_result[canonical_key] = {
                     "status": "polled",
                     "clicked": True,
@@ -519,12 +530,16 @@ class PinnedWhitelistRadar:
                 cursor.commit_staged(
                     staged_cursor_updates,
                     embedded_title_cache=(staged_title_updates or None),
+                    verified_cards=(staged_verified_cards or None),
                 )
             else:
                 if staged_title_updates:
                     title_cache.commit_entries(staged_title_updates)
-                if staged_cursor_updates:
-                    cursor.commit_staged(staged_cursor_updates)
+                if staged_cursor_updates or staged_verified_cards:
+                    cursor.commit_staged(
+                        staged_cursor_updates,
+                        verified_cards=(staged_verified_cards or None),
+                    )
 
         return response
 

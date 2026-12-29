@@ -1,30 +1,39 @@
 """
-[INPUT]: 依赖 Python 标准库 datetime、os、pathlib、threading、time、typing；依赖 attachment_scanner.py 的扫描、评分、dir_fd 安全打开与双 stat 哈希原语
-[OUTPUT]: 导出 SharedCooldownTracker、AttachmentRetriever、ClickDownloadCallback 并重导出 attachment_scanner 公共符号
-[POS]: p0_guard 的本地明文附件三层阶梯取件管线，默认启用有界时间窗拒旧同名文件、透传 scan_truncated、强制统一 deadline 与共享冷却
+[INPUT]: 依赖 Python 标准库 datetime、pathlib、threading、time、typing；依赖 allowlist.py、attachment_guard.py、attachment_scanner.py、config.py
+[OUTPUT]: 导出 SharedCooldownTracker、AttachmentRetriever、ClickDownloadCallback 并重导出 attachment_guard 与 attachment_scanner 公共符号
+[POS]: p0_guard 的本地明文附件三层阶梯取件（L1/L2/L3）管线，执行端到端 AnchoredRoot dir_fd 扫盘、共享根凭证校验与不完整扫描/基线 L3 降级
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import os
 from pathlib import Path
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from .allowlist import ChatAllowlist
+from .attachment_guard import guarded_find_local_attachments
 from .attachment_scanner import (
     DEFAULT_SUPPORTED_EXTENSIONS,
+    AnchoredCandidate,
+    AnchoredRoot,
     AttachmentClue,
     compute_file_sha256_verified,
     extract_attachment_clues,
     find_local_attachments,
+    hash_anchored_candidate,
+    is_within_time_window,
+    iter_anchored_candidates,
     iter_candidate_files,
+    make_verified_card_id,
     mtime_to_iso,
     open_file_safely_under_root,
     parse_size_to_bytes,
+    resolve_chat_subdir_parts,
     score_attachment_candidate,
 )
+from .config import AttachmentLayout
 
 ClickDownloadCallback = Callable[[AttachmentClue], bool]
 
@@ -58,18 +67,18 @@ class SharedCooldownTracker:
 class AttachmentRetriever:
     """
     Hardened three-tier local plaintext attachment retrieval pipeline:
-    - L1: Bounded-time-window zero-click disk scan (default 1800s window rejecting stale
-      old files like 2001 archives), `dir_fd` + `O_NOFOLLOW` verified SHA-256, and
-      ambiguity/size-mismatch rejection.
-    - L2: Opt-in single-left-click auto-download with pre-click baseline delta, shared
-      cooldown, stability polling, and unified scan+hash deadline.
-    - L3: Non-blocking graceful degradation returning `download_pending=True` + `scan_truncated`.
+    - P0-2: Enforces strict chat attribution (`per-chat` subdir isolation OR `shared`
+      layout requiring filename + positive declared size + time credential + unique match).
+    - P0-3: Uses pinned `AnchoredRoot` (`dir_fd` + `O_NOFOLLOW`) end-to-end.
+    - P1-5: Any truncated scan, hash timeout, or incomplete L2 baseline degrades to L3.
     """
 
     def __init__(
         self,
         files_dir: Path | str | None,
         *,
+        attachment_layout: AttachmentLayout = "shared",
+        policy: ChatAllowlist | None = None,
         allow_click_download: bool = False,
         supports_click_download: bool = True,
         max_click_download_mb: float = 50.0,
@@ -86,7 +95,9 @@ class AttachmentRetriever:
         sleep_fn: Callable[[float], None] = time.sleep,
         check_cancelled_fn: Callable[[], None] | None = None,
     ) -> None:
-        self._files_dir = Path(files_dir).expanduser().resolve(strict=False) if files_dir else None
+        self._files_dir = Path(files_dir).expanduser() if files_dir else None
+        self._layout: AttachmentLayout = attachment_layout
+        self._policy = policy
         self._allow_click_download = bool(allow_click_download)
         self._supports_click_download = bool(supports_click_download)
         self._max_click_bytes = int(max_click_download_mb * 1024 * 1024)
@@ -107,10 +118,19 @@ class AttachmentRetriever:
     def cooldown_tracker(self) -> SharedCooldownTracker:
         return self._cooldown
 
+    @property
+    def attachment_layout(self) -> AttachmentLayout:
+        return self._layout
+
     def _l3_pending(
-        self, clue: AttachmentClue, reason: str, *, scan_truncated: bool = False
+        self,
+        clue: AttachmentClue,
+        reason: str,
+        *,
+        scan_truncated: bool = False,
+        verified_card_id: str | None = None,
     ) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "path": None,
             "filename": clue.filename,
             "declared_size_bytes": clue.declared_size_bytes,
@@ -123,30 +143,43 @@ class AttachmentRetriever:
             "download_pending": True,
             "pending_reason": reason,
             "scan_truncated": scan_truncated,
-            **({"message_index": clue.message_index} if clue.message_index is not None else {}),
         }
+        if clue.message_index is not None:
+            out["message_index"] = clue.message_index
+        if verified_card_id:
+            out["verified_card_id"] = verified_card_id
+        return out
 
-    def _snapshot_baseline(self, *, deadline: float | None = None) -> dict[Path, tuple[int, int, int]]:
-        if self._files_dir is None or not self._files_dir.exists():
-            return {}
-        entries, _ = iter_candidate_files(
-            self._files_dir,
+    def _snapshot_baseline(
+        self,
+        anchored: AnchoredRoot,
+        *,
+        start_rel_parts: tuple[str, ...],
+        deadline: float | None = None,
+    ) -> tuple[dict[tuple[str, ...], tuple[int, int, int, int]], bool]:
+        entries, truncated, _ = iter_anchored_candidates(
+            anchored,
+            start_rel_parts=start_rel_parts,
             max_entries_visited=self._max_entries_visited,
             deadline=deadline,
             clock=self._clock,
             check_cancelled=self._check_cancelled,
         )
-        return {p: (st.st_ino, st.st_size, st.st_mtime_ns) for p, st in entries}
+        snap = {
+            c.rel_parts: (c.stat.st_dev, c.stat.st_ino, c.stat.st_size, c.stat.st_mtime_ns)
+            for c in entries
+        }
+        return (snap, truncated)
 
     def _scan_scored_matches(
         self,
+        anchored: AnchoredRoot,
         clue: AttachmentClue,
         *,
-        baseline: dict[Path, tuple[int, int, int]] | None = None,
+        start_rel_parts: tuple[str, ...],
+        baseline: dict[tuple[str, ...], tuple[int, int, int, int]] | None = None,
         deadline: float | None = None,
-    ) -> tuple[list[tuple[float, float, Path, os.stat_result, str]], bool]:
-        if self._files_dir is None or not self._files_dir.exists():
-            return ([], False)
+    ) -> tuple[list[tuple[float, float, AnchoredCandidate, str]], bool]:
         eff_clue = (
             clue
             if clue.reference_epoch is not None or self._time_window_sec is None
@@ -158,58 +191,66 @@ class AttachmentRetriever:
                 sender=clue.sender,
                 time_hint=clue.time_hint,
                 reference_epoch=time.time(),
+                has_time_credential=clue.has_time_credential,
+                verified_card_id=clue.verified_card_id,
                 card_hint=clue.card_hint,
             )
         )
         target_ym = datetime.fromtimestamp(
             eff_clue.reference_epoch or time.time(), tz=timezone.utc
         ).strftime("%Y-%m")
-        candidates, truncated = iter_candidate_files(
-            self._files_dir,
+        candidates, truncated, _ = iter_anchored_candidates(
+            anchored,
+            start_rel_parts=start_rel_parts,
             max_entries_visited=self._max_entries_visited,
             target_year_month=target_ym,
             deadline=deadline,
             clock=self._clock,
             check_cancelled=self._check_cancelled,
         )
-        scored: list[tuple[float, float, Path, os.stat_result, str]] = []
-        for path, st in candidates:
+        scored: list[tuple[float, float, AnchoredCandidate, str]] = []
+        for cand in candidates:
+            if not is_within_time_window(cand.stat, eff_clue.reference_epoch, self._time_window_sec):
+                continue
             if baseline is not None:
-                if baseline.get(path) == (st.st_ino, st.st_size, st.st_mtime_ns):
+                sig = (cand.stat.st_dev, cand.stat.st_ino, cand.stat.st_size, cand.stat.st_mtime_ns)
+                if baseline.get(cand.rel_parts) == sig:
                     continue
             conf, reason = score_attachment_candidate(
-                eff_clue, path, st, time_window_sec=self._time_window_sec
+                eff_clue, cand.name, cand.stat, time_window_sec=self._time_window_sec
             )
-            if conf >= self._min_confidence:
-                scored.append((conf, st.st_mtime, path, st, reason))
+            if conf > 0.0 and conf >= self._min_confidence:
+                scored.append((conf, cand.stat.st_mtime, cand, reason))
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
         return (scored, truncated)
 
     def _build_verified_hit(
         self,
+        anchored: AnchoredRoot,
         clue: AttachmentClue,
-        path: Path,
-        st: os.stat_result,
+        cand: AnchoredCandidate,
         conf: float,
         reason: str,
         tier: str,
         *,
         scan_truncated: bool,
+        verified_card_id: str | None,
         deadline: float | None = None,
-    ) -> dict[str, Any] | None:
-        hashed = compute_file_sha256_verified(
-            path,
-            st,
-            root_dir=self._files_dir,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        digest, final_st, timed_out = hash_anchored_candidate(
+            anchored,
+            cand,
             deadline=deadline,
             clock=self._clock,
+            check_cancelled=self._check_cancelled,
         )
-        if hashed is None:
-            return None
-        digest, final_st = hashed
-        return {
-            "path": str(path.resolve()),
-            "filename": path.name,
+        if timed_out:
+            return (None, True)
+        if digest is None or final_st is None:
+            return (None, False)
+        out: dict[str, Any] = {
+            "path": anchored.join_verified_path(cand.rel_parts),
+            "filename": cand.name,
             "queried_filename": clue.filename,
             "size_bytes": final_st.st_size,
             "sha256": digest,
@@ -219,117 +260,279 @@ class AttachmentRetriever:
             "retrieval_tier": tier,
             "download_pending": False,
             "scan_truncated": scan_truncated,
-            **({"message_index": clue.message_index} if clue.message_index is not None else {}),
         }
+        if clue.message_index is not None:
+            out["message_index"] = clue.message_index
+        if verified_card_id:
+            out["verified_card_id"] = verified_card_id
+        return (out, False)
 
-    def retrieve(self, clue: AttachmentClue, *, dry_run: bool = False) -> dict[str, Any]:
+    def retrieve(
+        self,
+        clue: AttachmentClue,
+        *,
+        dry_run: bool = False,
+        canonical_chat: str | None = None,
+        verified_card_id: str | None = None,
+    ) -> dict[str, Any]:
         """Resolve one attachment through L1 -> optional L2 -> L3 fallback."""
         self._check_cancelled()
+        eff_card_id = verified_card_id or clue.verified_card_id
         if self._files_dir is None:
-            return self._l3_pending(clue, "files_dir_unconfigured")
+            return self._l3_pending(clue, "files_dir_unconfigured", verified_card_id=eff_card_id)
 
-        l1_deadline = self._clock() + self._timeout_sec
-        l1_matches, l1_truncated = self._scan_scored_matches(clue, deadline=l1_deadline)
-        if len(l1_matches) >= 2 and (l1_matches[0][0] - l1_matches[1][0]) < 0.06:
-            return self._l3_pending(clue, "ambiguous_match", scan_truncated=l1_truncated)
-        if l1_matches:
-            conf, _, path, st, reason = l1_matches[0]
-            built = self._build_verified_hit(
-                clue, path, st, conf, reason, "L1", scan_truncated=l1_truncated, deadline=l1_deadline
-            )
-            if built is not None:
-                return built
-
-        if dry_run:
-            return self._l3_pending(clue, "dry_run_no_click", scan_truncated=l1_truncated)
-        if not self._allow_click_download:
-            return self._l3_pending(clue, "click_download_disabled", scan_truncated=l1_truncated)
-        if not self._supports_click_download or self._click_callback is None:
-            return self._l3_pending(clue, "click_callback_unavailable", scan_truncated=l1_truncated)
-        if clue.declared_size_bytes is None or clue.declared_size_bytes <= 0:
-            return self._l3_pending(clue, "unknown_file_size", scan_truncated=l1_truncated)
-        if clue.declared_size_bytes > self._max_click_bytes:
-            return self._l3_pending(
-                clue, "exceeds_max_click_download_mb", scan_truncated=l1_truncated
-            )
-
-        baseline = self._snapshot_baseline()
-        self._cooldown.wait_and_mark(
-            self._cooldown_sec,
-            clock=self._clock,
-            sleep_fn=self._sleep,
-            check_cancelled=self._check_cancelled,
-        )
+        start_rel: tuple[str, ...] = ()
+        if self._layout == "per-chat":
+            if not canonical_chat:
+                return self._l3_pending(clue, "unverified_chat_attribution", verified_card_id=eff_card_id)
+            sub_parts = resolve_chat_subdir_parts(canonical_chat, self._policy)
+            if sub_parts is None:
+                return self._l3_pending(clue, "chat_subdir_unavailable", verified_card_id=eff_card_id)
+            start_rel = sub_parts
+        elif canonical_chat is not None:
+            # P0-2 shared layout inside patrol: require full card provenance (size + time anchor).
+            if (
+                clue.declared_size_bytes is None
+                or clue.declared_size_bytes <= 0
+                or not clue.has_time_credential
+                or clue.reference_epoch is None
+            ):
+                return self._l3_pending(
+                    clue, "unverified_chat_attribution", verified_card_id=eff_card_id
+                )
 
         try:
-            triggered = bool(self._click_callback(clue))
-        except Exception:  # noqa: BLE001
-            return self._l3_pending(clue, "click_callback_error", scan_truncated=l1_truncated)
-        if not triggered:
-            return self._l3_pending(clue, "click_callback_rejected", scan_truncated=l1_truncated)
+            anchored_ctx = AnchoredRoot(self._files_dir)
+        except (OSError, ValueError):
+            return self._l3_pending(clue, "files_dir_not_found", verified_card_id=eff_card_id)
 
-        deadline = self._clock() + self._timeout_sec
-        tracked_path: Path | None = None
-        last_sig: tuple[int, int, int] | None = None
-        stable_hits = 0
-        any_truncated = l1_truncated
-
-        while True:
-            self._check_cancelled()
-            matches, truncated = self._scan_scored_matches(
-                clue, baseline=baseline, deadline=deadline
+        with anchored_ctx as anchored:
+            l1_deadline = self._clock() + self._timeout_sec
+            l1_matches, l1_truncated = self._scan_scored_matches(
+                anchored, clue, start_rel_parts=start_rel, deadline=l1_deadline
             )
-            any_truncated = any_truncated or truncated
-            if len(matches) >= 2 and (matches[0][0] - matches[1][0]) < 0.06:
-                return self._l3_pending(clue, "ambiguous_match", scan_truncated=any_truncated)
-            if matches:
-                conf, _, cand_path, cand_st, reason = matches[0]
-                cur_sig = (cand_st.st_ino, cand_st.st_size, cand_st.st_mtime_ns)
-                if tracked_path == cand_path and last_sig == cur_sig:
-                    stable_hits += 1
-                else:
-                    tracked_path, last_sig, stable_hits = cand_path, cur_sig, 1
-                if stable_hits >= self._stability_checks:
-                    built = self._build_verified_hit(
+            # P1-5: Never claim a unique L1 match from a truncated scan!
+            if l1_truncated:
+                return self._l3_pending(
+                    clue, "scan_truncated_unverified", scan_truncated=True, verified_card_id=eff_card_id
+                )
+            if len(l1_matches) >= 2 and (l1_matches[0][0] - l1_matches[1][0]) < 0.06:
+                return self._l3_pending(
+                    clue, "ambiguous_match", scan_truncated=False, verified_card_id=eff_card_id
+                )
+            if l1_matches:
+                conf, _, cand, reason = l1_matches[0]
+                built, hash_timed_out = self._build_verified_hit(
+                    anchored,
+                    clue,
+                    cand,
+                    conf,
+                    reason,
+                    "L1",
+                    scan_truncated=False,
+                    verified_card_id=eff_card_id,
+                    deadline=l1_deadline,
+                )
+                if hash_timed_out:
+                    return self._l3_pending(
                         clue,
-                        cand_path,
-                        cand_st,
-                        conf,
-                        reason,
-                        "L2",
-                        scan_truncated=any_truncated,
-                        deadline=deadline,
+                        "scan_truncated_unverified",
+                        scan_truncated=True,
+                        verified_card_id=eff_card_id,
                     )
-                    if built is not None:
-                        return built
-                    tracked_path, last_sig, stable_hits = None, None, 0
-            else:
-                tracked_path, last_sig, stable_hits = None, None, 0
+                if built is not None:
+                    return built
 
-            if self._clock() >= deadline:
-                return self._l3_pending(clue, "download_timeout", scan_truncated=any_truncated)
-            self._sleep(self._poll_interval_sec)
+            if dry_run:
+                return self._l3_pending(
+                    clue, "dry_run_no_click", scan_truncated=False, verified_card_id=eff_card_id
+                )
+            if not self._allow_click_download:
+                return self._l3_pending(
+                    clue, "click_download_disabled", scan_truncated=False, verified_card_id=eff_card_id
+                )
+            if not self._supports_click_download or self._click_callback is None:
+                return self._l3_pending(
+                    clue,
+                    "click_callback_unavailable",
+                    scan_truncated=False,
+                    verified_card_id=eff_card_id,
+                )
+            if clue.declared_size_bytes is None or clue.declared_size_bytes <= 0:
+                return self._l3_pending(
+                    clue, "unknown_file_size", scan_truncated=False, verified_card_id=eff_card_id
+                )
+            if clue.declared_size_bytes > self._max_click_bytes:
+                return self._l3_pending(
+                    clue,
+                    "exceeds_max_click_download_mb",
+                    scan_truncated=False,
+                    verified_card_id=eff_card_id,
+                )
+
+            base_deadline = self._clock() + self._timeout_sec
+            baseline, base_truncated = self._snapshot_baseline(
+                anchored, start_rel_parts=start_rel, deadline=base_deadline
+            )
+            # P1-5: Incomplete baseline -> MUST NOT click; degrade cleanly to L3!
+            if base_truncated:
+                return self._l3_pending(
+                    clue, "baseline_incomplete", scan_truncated=True, verified_card_id=eff_card_id
+                )
+
+            self._cooldown.wait_and_mark(
+                self._cooldown_sec,
+                clock=self._clock,
+                sleep_fn=self._sleep,
+                check_cancelled=self._check_cancelled,
+            )
+
+            try:
+                triggered = bool(self._click_callback(clue))
+            except Exception:  # noqa: BLE001
+                return self._l3_pending(
+                    clue, "click_callback_error", scan_truncated=False, verified_card_id=eff_card_id
+                )
+            if not triggered:
+                return self._l3_pending(
+                    clue, "click_callback_rejected", scan_truncated=False, verified_card_id=eff_card_id
+                )
+
+            deadline = self._clock() + self._timeout_sec
+            tracked_rel: tuple[str, ...] | None = None
+            last_sig: tuple[int, int, int, int] | None = None
+            stable_hits = 0
+            any_truncated = False
+
+            while True:
+                self._check_cancelled()
+                matches, truncated = self._scan_scored_matches(
+                    anchored, clue, start_rel_parts=start_rel, baseline=baseline, deadline=deadline
+                )
+                any_truncated = any_truncated or truncated
+                if truncated:
+                    tracked_rel, last_sig, stable_hits = None, None, 0
+                elif len(matches) >= 2 and (matches[0][0] - matches[1][0]) < 0.06:
+                    return self._l3_pending(
+                        clue,
+                        "ambiguous_match",
+                        scan_truncated=any_truncated,
+                        verified_card_id=eff_card_id,
+                    )
+                elif matches:
+                    conf, _, cand, reason = matches[0]
+                    cur_sig = (
+                        cand.stat.st_dev,
+                        cand.stat.st_ino,
+                        cand.stat.st_size,
+                        cand.stat.st_mtime_ns,
+                    )
+                    if tracked_rel == cand.rel_parts and last_sig == cur_sig:
+                        stable_hits += 1
+                    else:
+                        tracked_rel, last_sig, stable_hits = cand.rel_parts, cur_sig, 1
+                    if stable_hits >= self._stability_checks:
+                        built, hash_timed_out = self._build_verified_hit(
+                            anchored,
+                            clue,
+                            cand,
+                            conf,
+                            reason,
+                            "L2",
+                            scan_truncated=any_truncated,
+                            verified_card_id=eff_card_id,
+                            deadline=deadline,
+                        )
+                        if hash_timed_out:
+                            any_truncated = True
+                        elif built is not None:
+                            return built
+                        tracked_rel, last_sig, stable_hits = None, None, 0
+                else:
+                    tracked_rel, last_sig, stable_hits = None, None, 0
+
+                if self._clock() >= deadline:
+                    return self._l3_pending(
+                        clue,
+                        "scan_truncated_unverified" if any_truncated else "download_timeout",
+                        scan_truncated=any_truncated,
+                        verified_card_id=eff_card_id,
+                    )
+                self._sleep(self._poll_interval_sec)
+
+    def retrieve_for_messages_with_cards(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        canonical_chat: str | None = None,
+        reference_epoch: float | None = None,
+        dry_run: bool = False,
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+        """Extract structured file-card clues, record verified cards, and resolve with fault isolation."""
+        eff_ref = reference_epoch if reference_epoch is not None else time.time()
+        clues = extract_attachment_clues(messages, reference_epoch=eff_ref)
+        results: list[dict[str, Any]] = []
+        verified_cards: dict[str, dict[str, Any]] = {}
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        for clue in clues:
+            card_id: str | None = None
+            if (
+                canonical_chat
+                and clue.declared_size_bytes is not None
+                and clue.declared_size_bytes > 0
+                and clue.has_time_credential
+                and clue.reference_epoch is not None
+            ):
+                msg_fp = None
+                if clue.message_index is not None and 0 <= clue.message_index < len(messages):
+                    raw_fp = messages[clue.message_index].get("fingerprint")
+                    msg_fp = str(raw_fp) if raw_fp else None
+                card_id = make_verified_card_id(canonical_chat, clue, message_fingerprint=msg_fp)
+                verified_cards[card_id] = {
+                    "card_id": card_id,
+                    "canonical_chat": canonical_chat,
+                    "filename": clue.filename,
+                    "expected_ext": clue.expected_ext,
+                    "declared_size_bytes": clue.declared_size_bytes,
+                    "timestamp_epoch": float(clue.reference_epoch),
+                    "created_at": now_iso,
+                }
+            try:
+                results.append(
+                    self.retrieve(
+                        clue,
+                        dry_run=dry_run,
+                        canonical_chat=canonical_chat,
+                        verified_card_id=card_id,
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                results.append(
+                    self._l3_pending(clue, "retrieval_error", verified_card_id=card_id)
+                )
+        return (results, verified_cards)
 
     def retrieve_for_messages(
         self,
         messages: Sequence[Mapping[str, Any]],
         *,
+        canonical_chat: str | None = None,
         reference_epoch: float | None = None,
         dry_run: bool = False,
     ) -> list[dict[str, Any]]:
-        """Extract structured attachment clues and resolve each with per-item fault isolation."""
-        eff_ref = reference_epoch if reference_epoch is not None else time.time()
-        clues = extract_attachment_clues(messages, reference_epoch=eff_ref)
-        results: list[dict[str, Any]] = []
-        for clue in clues:
-            try:
-                results.append(self.retrieve(clue, dry_run=dry_run))
-            except Exception:  # noqa: BLE001
-                results.append(self._l3_pending(clue, "retrieval_error"))
+        results, _ = self.retrieve_for_messages_with_cards(
+            messages,
+            canonical_chat=canonical_chat,
+            reference_epoch=reference_epoch,
+            dry_run=dry_run,
+        )
         return results
 
 
 __all__ = [
+    "AnchoredCandidate",
+    "AnchoredRoot",
     "AttachmentClue",
     "AttachmentRetriever",
     "ClickDownloadCallback",
@@ -337,6 +540,12 @@ __all__ = [
     "SharedCooldownTracker",
     "extract_attachment_clues",
     "find_local_attachments",
+    "guarded_find_local_attachments",
+    "hash_anchored_candidate",
+    "is_within_time_window",
+    "iter_anchored_candidates",
+    "make_verified_card_id",
     "open_file_safely_under_root",
     "parse_size_to_bytes",
+    "resolve_chat_subdir_parts",
 ]

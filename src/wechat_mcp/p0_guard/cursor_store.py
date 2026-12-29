@@ -1,7 +1,7 @@
 """
 [INPUT]: 依赖 Python 标准库 dataclasses、datetime、hashlib、json、pathlib、re、typing、unicodedata；依赖 title_cache.py 的 atomic_write_json、file_lock、quarantine_corrupt_file、merge_title_mapping_dicts
-[OUTPUT]: 导出 OverlapStatus、CursorDiffResult、StagedCursorUpdate、MessageCursorStore、compute_message_base_hash
-[POS]: p0_guard 的确定性增量游标存储层，含跨进程 flock 逐键合并、坏 UTF-8/JSON 去重隔离、周期性重复窗口缺口检测与后置原子提交
+[OUTPUT]: 导出 OverlapStatus、CursorDiffResult、StagedCursorUpdate、MessageCursorStore、compute_message_base_hash、extract_message_id
+[POS]: p0_guard 的确定性增量游标与已核验文件卡存储层，持久化并按 message_id 对齐去重、跨进程 flock 逐键合并、坏 UTF-8/JSON 去重隔离与后置原子提交
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
 from __future__ import annotations
@@ -30,6 +30,7 @@ OverlapStatus = Literal[
     "ambiguous_periodic_window",
 ]
 _WS_RE = re.compile(r"\s+")
+_MAX_VERIFIED_CARDS = 2000
 
 
 def _utc_now_iso() -> str:
@@ -40,6 +41,17 @@ def _norm_token(value: Any) -> str:
     if value is None:
         return ""
     return _WS_RE.sub(" ", unicodedata.normalize("NFKC", str(value)).strip())
+
+
+def extract_message_id(msg: Mapping[str, Any]) -> str | None:
+    """Extract normalized non-empty message ID (`message_id`, `msg_id`, or `id`) if present."""
+    for key in ("message_id", "msg_id", "id"):
+        raw = msg.get(key)
+        if raw is not None and not isinstance(raw, bool):
+            token = _norm_token(raw)
+            if token:
+                return token
+    return None
 
 
 def _extract_sender_key(msg: Mapping[str, Any]) -> str:
@@ -73,13 +85,31 @@ def compute_message_base_hash(
 
 
 def _longest_suffix_prefix_overlap(
-    prev_hashes: Sequence[str], curr_hashes: Sequence[str]
+    prev_keys: Sequence[str], curr_keys: Sequence[str]
 ) -> int:
-    max_k = min(len(prev_hashes), len(curr_hashes))
+    max_k = min(len(prev_keys), len(curr_keys))
     for k in range(max_k, 0, -1):
-        if list(prev_hashes[-k:]) == list(curr_hashes[:k]):
+        if list(prev_keys[-k:]) == list(curr_keys[:k]):
             return k
     return 0
+
+
+def _merge_verified_cards(
+    existing: Mapping[str, Any], incoming: Mapping[str, Any]
+) -> dict[str, Any]:
+    merged: dict[str, Any] = {
+        str(k): dict(v) for k, v in existing.items() if isinstance(k, str) and isinstance(v, dict)
+    }
+    for k, v in incoming.items():
+        if isinstance(k, str) and isinstance(v, dict):
+            merged[k] = dict(v)
+    if len(merged) > _MAX_VERIFIED_CARDS:
+        ordered = sorted(
+            merged.items(),
+            key=lambda kv: str(kv[1].get("created_at") or ""),
+        )
+        merged = dict(ordered[-_MAX_VERIFIED_CARDS:])
+    return merged
 
 
 @dataclass(frozen=True)
@@ -111,9 +141,9 @@ class StagedCursorUpdate:
 
 class MessageCursorStore:
     """
-    Per-chat deterministic cursor & bounded sliding-window store with cross-process
-    `flock` per-key merging, corrupt UTF-8/JSON quarantine, periodic-window ambiguity
-    reporting, and two-phase `stage_diff` -> `commit_staged`.
+    Per-chat deterministic cursor, verified file-card provenance registry, and bounded
+    sliding-window store with `message_id` alignment, cross-process `flock` per-key
+    merging, corrupt UTF-8/JSON quarantine, and two-phase `stage_diff` -> `commit_staged`.
     """
 
     SCHEMA_VERSION = 1
@@ -133,6 +163,7 @@ class MessageCursorStore:
             "schema_version": self.SCHEMA_VERSION,
             "updated_at": None,
             "chats": {},
+            "verified_cards": {},
         }
         if self._path is not None and self._path.exists():
             self.load(dry_run=dry_run)
@@ -162,10 +193,17 @@ class MessageCursorStore:
                     raise ValueError(f"invalid window item in chat {ck!r}")
         if "title_cache" in loaded and not isinstance(loaded["title_cache"], dict):
             raise ValueError("state.title_cache must be a JSON object")
+        raw_cards = loaded.get("verified_cards", {})
+        if not isinstance(raw_cards, dict):
+            raise ValueError("state.verified_cards must be a JSON object")
+        for cid, card in raw_cards.items():
+            if not isinstance(cid, str) or not isinstance(card, dict):
+                raise ValueError(f"invalid verified_cards entry for {cid!r}")
         out: dict[str, Any] = {
             "schema_version": int(loaded.get("schema_version", self.SCHEMA_VERSION)),
             "updated_at": loaded.get("updated_at"),
             "chats": dict(chats),
+            "verified_cards": {k: dict(v) for k, v in raw_cards.items()},
         }
         if "title_cache" in loaded:
             out["title_cache"] = dict(loaded["title_cache"])
@@ -191,6 +229,17 @@ class MessageCursorStore:
     def get_embedded_title_cache(self) -> dict[str, Any]:
         raw = self._state.get("title_cache")
         return dict(raw) if isinstance(raw, dict) else {}
+
+    def get_verified_card(self, card_id: str, *, reload_disk: bool = True) -> dict[str, Any] | None:
+        if not isinstance(card_id, str) or not card_id.strip():
+            return None
+        if reload_disk and self._path is not None and self._path.exists():
+            self.load(dry_run=True)
+        cards = self._state.get("verified_cards")
+        if not isinstance(cards, dict):
+            return None
+        entry = cards.get(card_id.strip())
+        return dict(entry) if isinstance(entry, dict) else None
 
     def set_embedded_title_cache(self, mappings: dict[str, Any], *, save: bool = True) -> None:
         if not save or self._path is None:
@@ -233,7 +282,7 @@ class MessageCursorStore:
         upstream_has_more: bool = False,
         next_offset: int | None = None,
     ) -> tuple[CursorDiffResult, StagedCursorUpdate | None]:
-        """Compute incremental diff without mutating disk state."""
+        """Compute incremental diff with `message_id` alignment without mutating disk state."""
         existing_window = self.get_chat_window(chat_key)
         if not messages:
             return (
@@ -253,28 +302,39 @@ class MessageCursorStore:
                 None,
             )
 
-        prev_base_hashes = [
-            str(item["base_hash"])
-            for item in existing_window
-            if isinstance(item, dict) and item.get("base_hash")
-        ]
+        # P1-2: Build alignment keys incorporating persisted `message_id` whenever present.
+        prev_align_keys: list[str] = []
+        prev_has_id: list[bool] = []
+        for item in existing_window:
+            if not isinstance(item, dict):
+                continue
+            mid = item.get("message_id")
+            if isinstance(mid, str) and mid.strip():
+                prev_align_keys.append(f"id:{mid.strip()}")
+                prev_has_id.append(True)
+            elif item.get("base_hash"):
+                prev_align_keys.append(f"bh:{item['base_hash']}")
+                prev_has_id.append(False)
+
         seen_fps = {
             str(item["fp"])
             for item in existing_window
             if isinstance(item, dict) and item.get("fp")
         }
 
-        batch_items: list[tuple[dict[str, Any], str, str]] = []
+        batch_items: list[tuple[dict[str, Any], str, str, str | None, str]] = []
         current_time_bucket = ""
         for raw_msg in messages:
             msg_dict = dict(raw_msg)
             base_hash, current_time_bucket = compute_message_base_hash(
                 msg_dict, inherited_time_bucket=current_time_bucket
             )
-            batch_items.append((msg_dict, base_hash, current_time_bucket))
+            msg_id = extract_message_id(msg_dict)
+            align_key = f"id:{msg_id}" if msg_id is not None else f"bh:{base_hash}"
+            batch_items.append((msg_dict, base_hash, current_time_bucket, msg_id, align_key))
 
-        curr_base_hashes = [item[1] for item in batch_items]
-        overlap_len = _longest_suffix_prefix_overlap(prev_base_hashes, curr_base_hashes)
+        curr_align_keys = [item[4] for item in batch_items]
+        overlap_len = _longest_suffix_prefix_overlap(prev_align_keys, curr_align_keys)
 
         ordinal_counts: dict[str, int] = {}
         for entry in existing_window:
@@ -291,19 +351,21 @@ class MessageCursorStore:
         possible_gap = False
 
         distinct_time_buckets = {item[2] for item in batch_items if item[2]}
-        has_unique_id = all(bool(item[0].get("message_id")) for item in batch_items)
+        curr_all_have_id = all(item[3] is not None for item in batch_items)
+        matched_prev_all_have_id = (
+            overlap_len > 0 and all(prev_has_id[-overlap_len:])
+        )
+        aligned_by_unique_id = curr_all_have_id and matched_prev_all_have_id
 
         if not existing_window:
             overlap_status = "initial"
             possible_gap = bool(upstream_has_more)
         elif overlap_len > 0:
-            if overlap_len == len(curr_base_hashes) and upstream_has_more and not has_unique_id:
-                if len(set(curr_base_hashes)) == 1 and len(curr_base_hashes) >= 2:
+            if overlap_len == len(curr_align_keys) and upstream_has_more and not aligned_by_unique_id:
+                if len(set(curr_align_keys)) == 1 and len(curr_align_keys) >= 2:
                     overlap_status = "ambiguous_identical_window"
                     possible_gap = True
                 elif len(distinct_time_buckets) <= 1:
-                    # P1-6: Full-window match without unique timestamps/IDs when has_more=True
-                    # cannot distinguish unchanged history from an exact periodic rollover (e.g. A,B -> A,B).
                     overlap_status = "ambiguous_periodic_window"
                     possible_gap = True
                 else:
@@ -314,28 +376,32 @@ class MessageCursorStore:
             overlap_status = "no_overlap_gap"
             possible_gap = True
 
+        def _make_entry(
+            msg_dict: dict[str, Any],
+            base_hash: str,
+            time_bucket: str,
+            msg_id: str | None,
+            ordinal: int,
+        ) -> tuple[str, dict[str, Any]]:
+            if msg_id is not None:
+                fp = hashlib.sha256(f"id:{msg_id}".encode("utf-8")).hexdigest()
+            else:
+                fp = hashlib.sha256(f"{base_hash}#{ordinal}".encode("utf-8")).hexdigest()
+            entry: dict[str, Any] = {
+                "base_hash": base_hash,
+                "ordinal": ordinal,
+                "fp": fp,
+                "time_bucket": time_bucket,
+            }
+            if msg_id is not None:
+                entry["message_id"] = msg_id
+            return fp, entry
+
         if overlap_len > 0:
-            for msg_dict, base_hash, time_bucket in batch_items[overlap_len:]:
+            for msg_dict, base_hash, time_bucket, msg_id, _ in batch_items[overlap_len:]:
                 next_ord = ordinal_counts.get(base_hash, 0) + 1
                 ordinal_counts[base_hash] = next_ord
-                fp = hashlib.sha256(f"{base_hash}#{next_ord}".encode("utf-8")).hexdigest()
-                enriched = dict(msg_dict)
-                enriched["fingerprint"] = fp
-                new_messages.append(enriched)
-                appended_entries.append(
-                    {
-                        "base_hash": base_hash,
-                        "ordinal": next_ord,
-                        "fp": fp,
-                        "time_bucket": time_bucket,
-                    }
-                )
-        else:
-            batch_ordinals: dict[str, int] = {}
-            for msg_dict, base_hash, time_bucket in batch_items:
-                occ = batch_ordinals.get(base_hash, 0) + 1
-                batch_ordinals[base_hash] = occ
-                fp = hashlib.sha256(f"{base_hash}#{occ}".encode("utf-8")).hexdigest()
+                fp, entry = _make_entry(msg_dict, base_hash, time_bucket, msg_id, next_ord)
                 if fp in seen_fps:
                     skipped_count += 1
                     continue
@@ -343,14 +409,21 @@ class MessageCursorStore:
                 enriched = dict(msg_dict)
                 enriched["fingerprint"] = fp
                 new_messages.append(enriched)
-                appended_entries.append(
-                    {
-                        "base_hash": base_hash,
-                        "ordinal": occ,
-                        "fp": fp,
-                        "time_bucket": time_bucket,
-                    }
-                )
+                appended_entries.append(entry)
+        else:
+            batch_ordinals: dict[str, int] = {}
+            for msg_dict, base_hash, time_bucket, msg_id, _ in batch_items:
+                occ = batch_ordinals.get(base_hash, 0) + 1
+                batch_ordinals[base_hash] = occ
+                fp, entry = _make_entry(msg_dict, base_hash, time_bucket, msg_id, occ)
+                if fp in seen_fps:
+                    skipped_count += 1
+                    continue
+                seen_fps.add(fp)
+                enriched = dict(msg_dict)
+                enriched["fingerprint"] = fp
+                new_messages.append(enriched)
+                appended_entries.append(entry)
 
         projected_len = min(self._max_window_size, len(existing_window) + len(appended_entries))
         staged = (
@@ -385,9 +458,10 @@ class MessageCursorStore:
         updates: Sequence[StagedCursorUpdate],
         *,
         embedded_title_cache: dict[str, Any] | None = None,
+        verified_cards: Mapping[str, dict[str, Any]] | None = None,
     ) -> None:
-        """Atomically apply staged updates under cross-process `flock` with per-key merge."""
-        if not updates and embedded_title_cache is None:
+        """Atomically apply staged cursors, title cache, and verified cards under `flock`."""
+        if not updates and embedded_title_cache is None and not verified_cards:
             return
         with file_lock(self._path):
             if self._path is not None and self._path.exists():
@@ -416,6 +490,10 @@ class MessageCursorStore:
             if embedded_title_cache is not None:
                 self._state["title_cache"] = merge_title_mapping_dicts(
                     self.get_embedded_title_cache(), embedded_title_cache
+                )
+            if verified_cards:
+                self._state["verified_cards"] = _merge_verified_cards(
+                    self._state.get("verified_cards", {}), verified_cards
                 )
             self._state["schema_version"] = self.SCHEMA_VERSION
             self._state["updated_at"] = now_iso

@@ -1,19 +1,22 @@
 """
-[INPUT]: 依赖 Python 标准库 contextlib、json、time、typing；依赖 mcp.types 的 CallToolResult、TextContent、ToolAnnotations；依赖 allowlist.py、attachments.py、config.py、gui_lock.py、pinned_radar.py、title_cache.py
+[INPUT]: 依赖 anyio 与 Python 标准库 json、typing；依赖 mcp.types 的 CallToolResult、TextContent、ToolAnnotations；依赖 allowlist.py、attachments.py、compat_executor.py、config.py、gui_lock.py、pinned_radar.py、title_cache.py
 [OUTPUT]: 导出 STRICT_READ_ONLY_BASE_TOOLS、COMPAT_READ_ONLY_EXTRA_TOOLS、READ_ONLY_TOOL_ALLOWLIST、PER_CHAT_GUARDED_PARAMS、effective_readonly_tools、apply_p0_guard、reset_p0_guard
-[POS]: p0_guard 的 MCPServer 双重防线挂载层，执行 strict/compat 画像裁剪、compat 零 Cmd+F 读前鉴权、唯一 GUI 锁 fail-closed 串行、客户端防提权与会话绑定本地文件扫描
+[POS]: p0_guard 的 MCPServer 双重防线挂载层，执行 strict/compat 画像裁剪、compat 工作线程离循环零 Cmd+F 读前鉴权、全局跨进程 GUI 锁串行与共享附件归属门禁
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 import json
-import time
-from typing import Any, Callable, ContextManager, Iterator
+from typing import Any, Callable, ContextManager
 
+import anyio
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
-from .attachments import AttachmentRetriever, SharedCooldownTracker, find_local_attachments
+from .attachments import (
+    AttachmentRetriever,
+    SharedCooldownTracker,
+    guarded_find_local_attachments,
+)
 from .compat_executor import (
     execute_compat_visible_chat_tool as _execute_compat_visible_chat_tool,
     validate_client_tightening as _validate_client_tightening,
@@ -21,8 +24,8 @@ from .compat_executor import (
 from .config import P0GuardConfig
 from .gui_lock import (
     GuiLockUnavailableError,
+    get_default_gui_lock_factory,
     get_gui_lock_context_factory,
-    process_gui_mutex,
     register_gui_lock_context,
 )
 from .pinned_radar import (
@@ -69,7 +72,6 @@ _FILES_TOOL_ANNOTATIONS = ToolAnnotations(
     open_world_hint=False,
 )
 _BASELINE_ATTR = "_p0_guard_baseline"
-_MAX_ATTACHMENT_TIME_WINDOW_SEC = 86400.0
 
 
 def effective_readonly_tools(config: P0GuardConfig) -> frozenset[str]:
@@ -136,15 +138,12 @@ def _resolve_check_cancelled() -> Callable[[], None]:
 
 def _make_combined_gui_lock(
     gui_lock_factory: Callable[[], ContextManager[Any]],
-    state_file: Any,
+    check_cancelled: Callable[[], None],
 ) -> Callable[[], ContextManager[Any]]:
-    @contextmanager
-    def _combined() -> Iterator[None]:
-        with process_gui_mutex(state_file):
-            with gui_lock_factory():
-                yield
-
-    return _combined
+    return get_default_gui_lock_factory(
+        inproc_factory=gui_lock_factory,
+        check_cancelled=check_cancelled,
+    )
 
 
 def _snapshot_baseline(mcp_server: Any) -> dict[str, Any]:
@@ -180,7 +179,7 @@ def _register_p0_tools(
     check_cancelled_fn: Callable[[], None],
     shared_cooldown: SharedCooldownTracker,
 ) -> None:
-    combined_lock = _make_combined_gui_lock(gui_lock_factory, config.state_file)
+    combined_lock = _make_combined_gui_lock(gui_lock_factory, check_cancelled_fn)
 
     def _make_radar(
         *,
@@ -198,6 +197,8 @@ def _register_p0_tools(
         )
         retriever = AttachmentRetriever(
             config.wechat_files_dir,
+            attachment_layout=config.attachment_layout,
+            policy=config.allowlist,
             allow_click_download=eff_allow_click,
             supports_click_download=bool(getattr(eff_adapter, "supports_click_download", False)),
             max_click_download_mb=(
@@ -359,10 +360,10 @@ def _register_p0_tools(
     orig_add_tool(poll_pinned_whitelist, name="poll_pinned_whitelist", annotations=_RADAR_TOOL_ANNOTATIONS)
 
     if config.wechat_files_dir is not None:
-        locked_files_dir = config.wechat_files_dir
 
         def find_local_attachments_tool(
             chat_name: str | None = None,
+            verified_card_id: str | None = None,
             filename_query: str | None = None,
             extension: str | None = None,
             time_window_sec: float | None = None,
@@ -371,32 +372,20 @@ def _register_p0_tools(
         ) -> dict[str, Any]:
             """
             Read-only scan inside server-configured plaintext WeChat files directory.
-            Requires an authorized `chat_name` whenever chat policy is active (P0-6) and
-            enforces a bounded `time_window_sec`.
+            Enforces strict chat attribution (requires `verified_card_id` under `shared`
+            layout or isolated subdir under `per-chat` layout) and server time-window cap.
             """
-            eff_window = (
-                config.attachment_time_window_sec
-                if time_window_sec is None
-                else float(time_window_sec)
-            )
-            if eff_window <= 0 or eff_window > _MAX_ATTACHMENT_TIME_WINDOW_SEC:
-                return {
-                    "ok": False,
-                    "error": "privilege_escalation_denied",
-                    "error_code": "privilege_escalation_denied",
-                    "detail": f"time_window_sec must be in (0, {_MAX_ATTACHMENT_TIME_WINDOW_SEC}]",
-                }
-            res = find_local_attachments(
-                locked_files_dir,
+            res, _ = guarded_find_local_attachments(
+                config,
+                chat_name=chat_name,
+                verified_card_id=verified_card_id,
                 filename_query=filename_query,
                 extension=extension,
-                time_window_sec=eff_window,
+                time_window_sec=time_window_sec,
                 min_confidence=min_confidence,
-                limit=min(max(1, int(limit)), 100),
+                limit=limit,
                 check_cancelled=check_cancelled_fn,
             )
-            if chat_name:
-                res["chat_name"] = chat_name
             return res
 
         orig_add_tool(
@@ -518,16 +507,29 @@ def apply_p0_guard(
                             is_error=True,
                         )
 
-        # P0-4 & P0-5: Compat mode intercepts fetch_messages_by_chat / get_chat_info inside the
-        # singleton GUI lock with ZERO Cmd+F fallback and fresh Header auth BEFORE reading body!
+        # P0-4, P0-5, P1-1 & P1-3: Run compat executor OFF the async event loop on a worker
+        # thread inside the unified GUI lock, with unified field-whitelisted exception handling.
         if config.read_only and config.read_only_profile == "compat" and name in COMPAT_READ_ONLY_EXTRA_TOOLS:
-            payload, is_err = _execute_compat_visible_chat_tool(
-                name,
-                args,
-                config=config,
-                gui_lock_factory=_make_combined_gui_lock(eff_lock, config.state_file),
-                check_cancelled=eff_cancel,
-            )
+            combined = _make_combined_gui_lock(eff_lock, eff_cancel)
+            try:
+                payload, is_err = await anyio.to_thread.run_sync(
+                    lambda: _execute_compat_visible_chat_tool(
+                        name,
+                        args,
+                        config=config,
+                        gui_lock_factory=combined,
+                        check_cancelled=eff_cancel,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                err_raw = {
+                    "ok": False,
+                    "error": "compat_execution_error",
+                    "error_code": "compat_execution_error",
+                    "detail": type(exc).__name__,
+                }
+                payload = policy.sanitize_error_payload(err_raw) if policy is not None else err_raw
+                is_err = True
             return _to_tool_result(payload, convert_result=convert_result, is_error=is_err)
 
         raw_result = await orig_call_tool(name, args, context, convert_result=convert_result)

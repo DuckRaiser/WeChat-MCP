@@ -58,7 +58,11 @@ from .p0_guard.cli import (
     configure_mcp_server_from_env,
     maybe_run_p0_cli_command,
 )
-from .p0_guard.gui_lock import get_shared_gui_lock_object, register_gui_lock_context
+from .p0_guard.gui_lock import (
+    get_shared_gui_lock_object,
+    process_gui_mutex,
+    register_gui_lock_context,
+)
 from .publish_moment_utils import publish_moment as _publish_moment
 from .read_chat_link_utils import (
     ChatLinkError,
@@ -387,7 +391,7 @@ def _run_serialized() -> Iterator[None]:
     )
     try:
         check_cancelled()
-        with wechat_turn_cache():
+        with process_gui_mutex(check_cancelled=check_cancelled), wechat_turn_cache():
             yield
     finally:
         _WECHAT_GUI_LOCK.release()

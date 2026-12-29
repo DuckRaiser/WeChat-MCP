@@ -12,7 +12,7 @@ import os
 import sys
 from typing import Any, Callable, ContextManager, Mapping, Sequence
 
-from .attachments import AttachmentRetriever, find_local_attachments
+from .attachments import AttachmentRetriever, guarded_find_local_attachments
 from .config import (
     ENV_READ_ONLY,
     ENV_READ_ONLY_PROFILE,
@@ -20,7 +20,7 @@ from .config import (
     build_p0_config,
     parse_bool_flag,
 )
-from .gui_lock import process_gui_mutex
+from .gui_lock import get_default_gui_lock_factory
 from .pinned_radar import (
     PinnedWhitelistRadar,
     ProductionWeChatRadarAdapter,
@@ -45,6 +45,7 @@ def add_p0_cli_arguments(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--state-file", default=None, help="Path to atomic JSON cursor & embedded title cache state file")
     group.add_argument("--title-cache-file", default=None, help="Optional separate JSON file for truncated-name <-> full Header cache")
     group.add_argument("--wechat-files-dir", default=None, help="Path to local WeChat 4.x plaintext files root")
+    group.add_argument("--attachment-layout", choices=["shared", "per-chat"], default=None, help="Local files layout: shared (WeChat 4.x default) or per-chat")
     group.add_argument("--allow-click-download", action="store_true", default=None, help="Opt-in L2 single-left-click auto-download (default OFF)")
     group.add_argument("--max-click-download-mb", type=float, default=None, help="L2 file size safety cap in MB (default: 50.0)")
     group.add_argument("--click-download-cooldown-sec", type=float, default=None, help="Cooldown seconds between L2 clicks (default: 2.0)")
@@ -54,11 +55,14 @@ def add_p0_cli_arguments(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--stop-after-clean-rows", type=int, default=None, help="Early stop after N consecutive non-unread non-pinned rows (default: 4)")
     group.add_argument("--max-chats-per-poll", type=int, default=None, help="Max chat switches per poll cycle (default: 10)")
     group.add_argument("--max-messages-per-chat", type=int, default=None, help="Hard server cap on messages read per chat (default: 50)")
+    group.add_argument("--max-message-offset", type=int, default=None, help="Hard server cap on compat message offset (default: 200)")
     group.add_argument("--min-action-delay-sec", type=float, default=None, help="Minimum humanized delay between chat switches/scrolls")
     group.add_argument("--max-action-delay-sec", type=float, default=None, help="Maximum humanized delay between chat switches/scrolls")
     group.add_argument("--poll-unread-sweep", action="store_true", help="Run a one-shot Top-Active Unread Sweep and print JSON")
     group.add_argument("--poll-pinned", action="store_true", help="Run a one-shot pinned-only whitelist poll and print JSON")
     group.add_argument("--find-attachments", nargs="?", const="", default=None, help="Run a one-shot local plaintext attachment scan")
+    group.add_argument("--chat-name", default=None, help="Authorized chat name for --find-attachments")
+    group.add_argument("--verified-card-id", default=None, help="Radar verified_card_id required under shared attachment layout")
     group.add_argument("--dry-run", action="store_true", help="Compute incremental results without disk writes or L2 clicks")
     group.add_argument("--message-limit", type=int, default=None, help="Max messages fetched per unread chat (capped by --max-messages-per-chat)")
 
@@ -79,6 +83,7 @@ def config_from_cli_args(
         state_file=getattr(args, "state_file", None),
         title_cache_file=getattr(args, "title_cache_file", None),
         wechat_files_dir=getattr(args, "wechat_files_dir", None),
+        attachment_layout=getattr(args, "attachment_layout", None),
         allow_click_download=getattr(args, "allow_click_download", None),
         max_click_download_mb=getattr(args, "max_click_download_mb", None),
         click_download_cooldown_sec=getattr(args, "click_download_cooldown_sec", None),
@@ -88,6 +93,7 @@ def config_from_cli_args(
         stop_after_clean_rows=getattr(args, "stop_after_clean_rows", None),
         max_chats_per_poll=getattr(args, "max_chats_per_poll", None),
         max_messages_per_chat=getattr(args, "max_messages_per_chat", None),
+        max_message_offset=getattr(args, "max_message_offset", None),
         min_action_delay_sec=getattr(args, "min_action_delay_sec", None),
         max_action_delay_sec=getattr(args, "max_action_delay_sec", None),
         enable_p0_tools=getattr(args, "enable_p0_tools", None),
@@ -190,21 +196,14 @@ def maybe_run_p0_cli_command(
         return 2
 
     if find_query is not None:
-        if config.wechat_files_dir is None:
-            payload: dict[str, Any] = {
-                "ok": False,
-                "error": "files_dir_not_configured",
-                "detail": "Provide --wechat-files-dir or WECHAT_MCP_FILES_DIR.",
-            }
-            out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-            return 1
-        payload = find_local_attachments(
-            config.wechat_files_dir,
+        payload, is_err = guarded_find_local_attachments(
+            config,
+            chat_name=getattr(args, "chat_name", None),
+            verified_card_id=getattr(args, "verified_card_id", None),
             filename_query=find_query or None,
-            time_window_sec=config.attachment_time_window_sec,
         )
         out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-        return 0 if payload.get("ok") else 1
+        return 1 if is_err or not payload.get("ok") else 0
 
     if config.allowlist is None:
         payload = {
@@ -227,6 +226,8 @@ def maybe_run_p0_cli_command(
     try:
         retriever = AttachmentRetriever(
             config.wechat_files_dir,
+            attachment_layout=config.attachment_layout,
+            policy=config.allowlist,
             allow_click_download=config.allow_click_download,
             supports_click_download=bool(getattr(adapter, "supports_click_download", False)),
             max_click_download_mb=config.max_click_download_mb,
@@ -243,7 +244,7 @@ def maybe_run_p0_cli_command(
             attachment_retriever=retriever,
             min_action_delay_sec=config.min_action_delay_sec,
             max_action_delay_sec=config.max_action_delay_sec,
-            gui_lock_factory=lambda: process_gui_mutex(config.state_file),
+            gui_lock_factory=get_default_gui_lock_factory(),
         )
         payload = (
             radar.poll_pinned_whitelist(

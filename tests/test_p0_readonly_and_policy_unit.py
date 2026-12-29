@@ -181,16 +181,19 @@ def test_compat_readonly_forbids_cmd_f_and_verifies_fresh_header_before_body_rea
             assert r_cap.is_error is True
             assert _extract_payload(r_cap)["error"] == "privilege_escalation_denied"
 
-            # 4. Matching fresh Header -> reads body with expand_forwarded=False, transcribe_voice=False!
+            # 4. Matching fresh Header -> reads body with expand_forwarded=False, transcribe_voice=False & bounded max_scrolls!
             state["active_header"] = "苏州铜盟&昆山顺天"
             r_ok = await client.call_tool(
                 "fetch_messages_by_chat",
                 {"chat_name": "苏州铜盟&昆山顺天", "limit": 10, "expand_forwarded": True, "transcribe_voice": True},
             )
             assert r_ok.is_error is False
-            assert body_reads == [
-                {"limit": 10, "offset": 0, "expand_forwarded": False, "transcribe_voice": False}
-            ]
+            assert len(body_reads) == 1
+            assert body_reads[0]["limit"] == 10
+            assert body_reads[0]["offset"] == 0
+            assert body_reads[0]["expand_forwarded"] is False
+            assert body_reads[0]["transcribe_voice"] is False
+            assert isinstance(body_reads[0]["max_scrolls"], int) and 2 <= body_reads[0]["max_scrolls"] <= 40
             assert cmd_f_calls == []
 
     anyio.run(_run)

@@ -236,15 +236,32 @@ def test_cli_exit_codes_and_mcp_session_scoped_attachments_integration(tmp_path:
         async with Client(server_mod.mcp) as client:
             res_poll = await client.call_tool("poll_unread_sweep", {"dry_run": False})
             assert res_poll.is_error is False
-            assert res_poll.structured_content["chats"]["苏州铜盟&昆山顺天"]["attachments"][0]["sha256"] == _sha256_bytes(doc_bytes)
+            att0 = res_poll.structured_content["chats"]["苏州铜盟&昆山顺天"]["attachments"][0]
+            assert att0["sha256"] == _sha256_bytes(doc_bytes)
+            card_id = att0["verified_card_id"]
+            assert card_id.startswith("card_")
 
-            # Authorized chat_name succeeds cleanly!
-            res_find = await client.call_tool(
+            # P0-2: Blind find_local_attachments without verified_card_id in shared root is REJECTED!
+            res_blind = await client.call_tool(
                 "find_local_attachments",
                 {"chat_name": "苏州铜盟&昆山顺天", "filename_query": "年度框架合同.pdf"},
             )
+            assert res_blind.is_error is True
+            assert res_blind.structured_content["error"] == "unverified_chat_attribution"
+            assert res_blind.structured_content["returned_count"] == 0
+
+            # With radar-issued verified_card_id bound to the authorized chat, lookup succeeds!
+            res_find = await client.call_tool(
+                "find_local_attachments",
+                {
+                    "chat_name": "苏州铜盟&昆山顺天",
+                    "verified_card_id": card_id,
+                    "filename_query": "年度框架合同.pdf",
+                },
+            )
             assert res_find.is_error is False
             assert res_find.structured_content["returned_count"] == 1
+            assert res_find.structured_content["matches"][0]["sha256"] == _sha256_bytes(doc_bytes)
 
     anyio.run(_run)
     assert state_file.exists()

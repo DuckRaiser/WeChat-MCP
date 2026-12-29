@@ -37,20 +37,16 @@ def validate_client_tightening(
 ) -> dict[str, Any] | None:
     """Reject any client attempt to widen server-configured caps, pass NaN/inf, or enable disabled L2."""
     violations: list[str] = []
-    if max_scroll_pages is not None and (isinstance(max_scroll_pages, bool) or int(max_scroll_pages) > config.max_scroll_pages):
-        violations.append(f"max_scroll_pages={max_scroll_pages} exceeds cap {config.max_scroll_pages}")
-    if stop_after_clean_rows is not None and (isinstance(stop_after_clean_rows, bool) or int(stop_after_clean_rows) > config.stop_after_clean_rows):
-        violations.append(
-            f"stop_after_clean_rows={stop_after_clean_rows} exceeds cap {config.stop_after_clean_rows}"
-        )
-    if max_chats_per_poll is not None and (isinstance(max_chats_per_poll, bool) or int(max_chats_per_poll) > config.max_chats_per_poll):
-        violations.append(
-            f"max_chats_per_poll={max_chats_per_poll} exceeds cap {config.max_chats_per_poll}"
-        )
-    if message_limit is not None and (isinstance(message_limit, bool) or int(message_limit) > config.max_messages_per_chat):
-        violations.append(
-            f"message_limit={message_limit} exceeds server cap {config.max_messages_per_chat}"
-        )
+    def _check_int_cap(name: str, val: Any, upper: int) -> None:
+        if val is None:
+            return
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1 or val > upper:
+            violations.append(f"{name}={val!r} must be an integer in [1, {upper}]")
+
+    _check_int_cap("max_scroll_pages", max_scroll_pages, config.max_scroll_pages)
+    _check_int_cap("stop_after_clean_rows", stop_after_clean_rows, config.stop_after_clean_rows)
+    _check_int_cap("max_chats_per_poll", max_chats_per_poll, config.max_chats_per_poll)
+    _check_int_cap("message_limit", message_limit, config.max_messages_per_chat)
     if allow_click_download is True and not config.allow_click_download:
         violations.append("allow_click_download=True denied because server disabled L2 click download")
 

@@ -12,6 +12,7 @@ from typing import Any, Callable
 from .attachment_scanner import find_local_attachments, resolve_chat_subdir_parts
 from .config import P0GuardConfig
 from .cursor_store import MessageCursorStore
+from .title_cache import CorruptStateError
 
 
 def guarded_find_local_attachments(
@@ -143,9 +144,7 @@ def guarded_find_local_attachments(
         res["attachment_layout"] = "per-chat"
         return (res, not res.get("ok", True))
 
-    if scoped and config.attachment_layout == "shared":
-        assert canonical_chat is not None
-
+    if config.attachment_layout == "shared":
         def _unverified(detail: str) -> tuple[dict[str, Any], bool]:
             return (
                 {
@@ -168,12 +167,29 @@ def guarded_find_local_attachments(
             )
         if config.state_file is None or not config.state_file.exists():
             return _unverified("Radar state_file is required to verify verified_card_id provenance.")
-        store = MessageCursorStore(config.state_file, dry_run=True)
-        card = store.get_verified_card(cid, reload_disk=False)
+        try:
+            store = MessageCursorStore(config.state_file, dry_run=True)
+            card = store.get_verified_card(cid, reload_disk=False)
+        except CorruptStateError as exc:
+            return (
+                {
+                    "ok": False,
+                    "error": "corrupt_state",
+                    "error_code": "corrupt_state",
+                    "detail": str(exc),
+                },
+                True,
+            )
         if card is None:
             return _unverified(f"Unknown verified_card_id: {cid!r}")
-        if card.get("canonical_chat") != canonical_chat:
+
+        expected_chat = canonical_chat or (
+            chat_name.strip() if isinstance(chat_name, str) and chat_name.strip() else None
+        )
+        card_chat = str(card.get("canonical_chat") or "").strip()
+        if not card_chat or (expected_chat is not None and card_chat != expected_chat):
             return _unverified("verified_card_id belongs to a different chat than requested.")
+        resolved_chat = expected_chat or card_chat
 
         card_filename = str(card.get("filename") or "").strip()
         card_size = card.get("declared_size_bytes")
@@ -201,7 +217,7 @@ def guarded_find_local_attachments(
             limit=2,
             check_cancelled=check_cancelled,
         )
-        res["chat_name"] = canonical_chat
+        res["chat_name"] = resolved_chat
         res["verified_card_id"] = cid
         res["attachment_layout"] = "shared"
         if res.get("scan_truncated"):
@@ -222,9 +238,39 @@ def guarded_find_local_attachments(
             res["returned_count"] = 1
         return (res, not res.get("ok", True))
 
-    # Unscoped standalone mode (no policy and not read-only)
+    # per-chat layout without policy still requires an explicit chat subdir (no root-wide blind scan)
+    target_chat = canonical_chat or (
+        chat_name.strip() if isinstance(chat_name, str) and chat_name.strip() else None
+    )
+    if not target_chat:
+        return (
+            {
+                "ok": False,
+                "error": "chat_not_allowed",
+                "error_code": "chat_not_allowed",
+                "reason": "missing_chat_name",
+                "matches": [],
+                "returned_count": 0,
+            },
+            True,
+        )
+    sub_parts = resolve_chat_subdir_parts(target_chat, policy)
+    if sub_parts is None:
+        return (
+            {
+                "ok": False,
+                "error": "chat_subdir_unavailable",
+                "error_code": "chat_subdir_unavailable",
+                "download_pending": True,
+                "pending_reason": "chat_subdir_unavailable",
+                "matches": [],
+                "returned_count": 0,
+            },
+            True,
+        )
     res = find_local_attachments(
         config.wechat_files_dir,
+        start_rel_parts=sub_parts,
         filename_query=filename_query,
         extension=extension,
         time_window_sec=eff_window,
@@ -232,6 +278,6 @@ def guarded_find_local_attachments(
         limit=min(max(1, int(limit)), 100),
         check_cancelled=check_cancelled,
     )
-    if chat_name:
-        res["chat_name"] = chat_name
+    res["chat_name"] = target_chat
+    res["attachment_layout"] = "per-chat"
     return (res, not res.get("ok", True))

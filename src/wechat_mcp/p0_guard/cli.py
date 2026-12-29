@@ -196,12 +196,23 @@ def maybe_run_p0_cli_command(
         return 2
 
     if find_query is not None:
-        payload, is_err = guarded_find_local_attachments(
-            config,
-            chat_name=getattr(args, "chat_name", None),
-            verified_card_id=getattr(args, "verified_card_id", None),
-            filename_query=find_query or None,
-        )
+        try:
+            payload, is_err = guarded_find_local_attachments(
+                config,
+                chat_name=getattr(args, "chat_name", None),
+                verified_card_id=getattr(args, "verified_card_id", None),
+                filename_query=find_query or None,
+            )
+        except CorruptStateError as exc:
+            payload, is_err = (
+                {
+                    "ok": False,
+                    "error": "corrupt_state",
+                    "error_code": "corrupt_state",
+                    "detail": str(exc),
+                },
+                True,
+            )
         out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         return 1 if is_err or not payload.get("ok") else 0
 

@@ -38,8 +38,9 @@ _FILENAME_IN_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _FILE_CARD_MARKER_RE = re.compile(r"^\s*[\[【(](?:file|文件)[\]】)]\s*", re.IGNORECASE)
-_CLOCK_ONLY_RE = re.compile(
-    r"^(?:昨天|昨日|yesterday)?\s*(\d{1,2}):(\d{2})(?::(\d{2}))?$", re.IGNORECASE
+_ISO_DATETIME_TIME_RE = re.compile(r"[T ]\d{1,2}:\d{2}")
+_CN_FULL_DATETIME_RE = re.compile(
+    r"^(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s+(\d{1,2}):(\d{2})(?::(\d{2}))?$"
 )
 
 
@@ -103,6 +104,17 @@ def mtime_to_iso(mtime: float) -> str:
 def _parse_message_time_credential(
     msg: Mapping[str, Any], *, reference_epoch: float | None
 ) -> tuple[float | None, bool]:
+    """
+    Parse a strict complete timestamp credential from a file-card message (P0-2):
+    - Numeric finite `timestamp_epoch` -> `(epoch, True)`.
+    - Complete ISO date+time (`YYYY-MM-DD[T ]HH:MM...`) or Chinese full date+time
+      (`YYYY年M月D日 HH:MM[:SS]`) -> exact epoch (`has_time_credential=True`), interpreting
+      naive strings in local timezone while preserving explicit `Z`/`±HH:MM` offsets.
+    - Clock-only, relative, or year-less strings (`"09:15"`, `"14:20"`, `"今天 14:20"`,
+      `"昨天 14:20"`, `"12月29日 14:20"`) NEVER substitute `reference_epoch` (poll time)
+      and ALWAYS return `(None, False)`.
+    """
+    _ = reference_epoch  # Never substitute poll time for a missing/incomplete card timestamp.
     raw_ts = msg.get("timestamp_epoch")
     if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
         fval = float(raw_ts)
@@ -110,18 +122,36 @@ def _parse_message_time_credential(
             return (fval, True)
     raw_time = str(msg.get("time") or "").strip()
     if not raw_time:
-        return (reference_epoch, False)
-    iso_candidate = raw_time.replace("Z", "+00:00")
-    try:
-        dt = datetime.fromisoformat(iso_candidate)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return (dt.timestamp(), True)
-    except ValueError:
-        pass
-    if _CLOCK_ONLY_RE.match(raw_time):
-        return (reference_epoch, reference_epoch is not None)
-    return (reference_epoch, False)
+        return (None, False)
+
+    local_tz = datetime.now().astimezone().tzinfo or timezone.utc
+    if _ISO_DATETIME_TIME_RE.search(raw_time):
+        iso_candidate = raw_time.replace("Z", "+00:00")
+        try:
+            dt = datetime.fromisoformat(iso_candidate)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=local_tz)
+            return (dt.timestamp(), True)
+        except ValueError:
+            pass
+
+    cn_m = _CN_FULL_DATETIME_RE.match(raw_time)
+    if cn_m is not None:
+        try:
+            dt = datetime(
+                int(cn_m.group(1)),
+                int(cn_m.group(2)),
+                int(cn_m.group(3)),
+                int(cn_m.group(4)),
+                int(cn_m.group(5)),
+                int(cn_m.group(6) or 0),
+                tzinfo=local_tz,
+            )
+            return (dt.timestamp(), True)
+        except ValueError:
+            pass
+
+    return (None, False)
 
 
 @dataclass(frozen=True)

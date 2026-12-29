@@ -218,7 +218,13 @@ def test_cli_exit_codes_and_mcp_session_scoped_attachments_integration(tmp_path:
         def read_current_chat_messages(self, *, limit: int) -> MessagePageSnapshot:
             _ = limit
             return MessagePageSnapshot(
-                messages=({"sender": "OTHER", "time": "16:00", "text": "[File] 年度框架合同.pdf (22 B)"},)
+                messages=(
+                    {
+                        "sender": "OTHER",
+                        "timestamp_epoch": time.time(),
+                        "text": "[File] 年度框架合同.pdf (22 B)",
+                    },
+                )
             )
 
         def click_attachment_card(self, _clue: AttachmentClue) -> bool:

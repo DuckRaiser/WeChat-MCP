@@ -45,14 +45,16 @@ def _default_check_cancelled() -> Callable[[], None]:
 
 def default_gui_lock_path() -> Path:
     """
-    Return the macOS-user-unique cross-process GUI lock path, independent of `state_file`.
-    Override with `WECHAT_MCP_GUI_LOCK_FILE` only for isolated tests or custom deployments.
+    Return the macOS-user-unique cross-process GUI lock path, independent of `state_file`
+    and immune to `TMPDIR` divergence between launchd/cron and terminal sessions (uses
+    `/tmp/wechat-mcp-gui-{uid}.lock` on POSIX unless `WECHAT_MCP_GUI_LOCK_FILE` is set).
     """
     env_path = os.environ.get(ENV_GUI_LOCK_FILE)
     if env_path and env_path.strip():
         return Path(env_path).expanduser().resolve(strict=False)
     uid = os.getuid() if hasattr(os, "getuid") else 0
-    return Path(tempfile.gettempdir()) / f"wechat-mcp-gui-{uid}.lock"
+    base = Path("/tmp") if os.name == "posix" else Path(tempfile.gettempdir())
+    return base / f"wechat-mcp-gui-{uid}.lock"
 
 
 def get_shared_gui_lock_object(factory: Callable[[], Any]) -> Any:

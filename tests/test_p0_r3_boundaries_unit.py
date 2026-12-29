@@ -266,7 +266,7 @@ def test_p0_2_and_p0_3_shared_vs_per_chat_attribution_and_anchored_root_symlink_
                 messages=(
                     {
                         "sender": "OTHER",
-                        "time": "15:30",
+                        "timestamp_epoch": time.time(),
                         "media_type": "file",
                         "filename": "报价.pdf",
                         "size_bytes": len(secret_bytes),
@@ -594,3 +594,161 @@ def test_p1_2_message_id_cursor_alignment_and_p1_4_p1_5_hard_filters_and_cross_i
             ],
             mode="allowlist",
         )
+
+
+def test_r4_clock_only_rejected_unscoped_shared_blocked_corrupt_state_tmpdir_and_neg_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    R4 final hardening regressions:
+    - P0-2 main: Bare clock / relative / year-less strings NEVER substitute poll time,
+      mint 0 verified_cards, and degrade to L3 `unverified_chat_attribution`; full
+      date+time parses in local tz (naive) or explicit tz (Z/offset).
+    - P0-2 secondary: Unscoped (no policy, no read_only) `shared` layout blocks blind
+      scans in BOTH MCP guard and CLI (`unverified_chat_attribution`, exit code 1, 0 files).
+    - P2-A: `CorruptStateError` caught cleanly in `guarded_find_local_attachments` and CLI
+      (`error="corrupt_state"`, exit code 1, 0 backups created).
+    - P2-B: POSIX default GUI lock path stays fixed at `/tmp/wechat-mcp-gui-<uid>.lock`
+      regardless of `TMPDIR`.
+    - P2-C: Negative / non-positive integer caps explicitly rejected by `validate_client_tightening`.
+    """
+    from datetime import datetime, timezone
+    from wechat_mcp.p0_guard import (
+        default_gui_lock_path,
+        extract_attachment_clues,
+        guarded_find_local_attachments,
+    )
+    from wechat_mcp.p0_guard.compat_executor import validate_client_tightening
+
+    shared_root = tmp_path / "r4_shared"
+    ym = shared_root / "file" / "2026-12"
+    ym.mkdir(parents=True)
+    payload = b"%PDF-1.7\nr4-clock-test"
+    (ym / "报价.pdf").write_bytes(payload)
+    poll_epoch = time.time()
+
+    # 1. P0-2 main: clock-only / relative / year-less strings MUST return (None, False)
+    for bad_time in ("09:15", "14:20", "今天 14:20", "昨天 14:20", "12月29日 14:20"):
+        (clue,) = extract_attachment_clues(
+            [{"sender": "OTHER", "time": bad_time, "filename": "报价.pdf", "size_bytes": len(payload)}],
+            reference_epoch=poll_epoch,
+        )
+        assert clue.has_time_credential is False
+        assert clue.reference_epoch is None
+
+    ret = AttachmentRetriever(shared_root, attachment_layout="shared")
+    res_list, cards = ret.retrieve_for_messages_with_cards(
+        [{"sender": "OTHER", "time": "14:20", "media_type": "file", "filename": "报价.pdf", "size_bytes": len(payload)}],
+        canonical_chat="群A",
+        reference_epoch=poll_epoch,
+        dry_run=False,
+    )
+    assert cards == {}
+    assert res_list[0]["retrieval_tier"] == "L3"
+    assert res_list[0]["pending_reason"] == "unverified_chat_attribution"
+    assert "verified_card_id" not in res_list[0]
+
+    # Full date+time strings: naive -> local tz; Z -> UTC
+    local_tz = datetime.now().astimezone().tzinfo
+    (clue_iso_naive,) = extract_attachment_clues(
+        [{"filename": "报价.pdf", "size_bytes": 10, "time": "2026-12-29 14:20"}],
+        reference_epoch=poll_epoch,
+    )
+    assert clue_iso_naive.has_time_credential is True
+    assert clue_iso_naive.reference_epoch == datetime(2026, 12, 29, 14, 20, tzinfo=local_tz).timestamp()
+
+    (clue_cn,) = extract_attachment_clues(
+        [{"filename": "报价.pdf", "size_bytes": 10, "time": "2026年12月29日 14:20"}],
+        reference_epoch=poll_epoch,
+    )
+    assert clue_cn.has_time_credential is True
+    assert clue_cn.reference_epoch == datetime(2026, 12, 29, 14, 20, tzinfo=local_tz).timestamp()
+
+    (clue_utc,) = extract_attachment_clues(
+        [{"filename": "报价.pdf", "size_bytes": 10, "time": "2026-12-29T09:15:00Z"}],
+        reference_epoch=poll_epoch,
+    )
+    assert clue_utc.has_time_credential is True
+    assert clue_utc.reference_epoch == datetime(2026, 12, 29, 9, 15, tzinfo=timezone.utc).timestamp()
+
+    # 2. P0-2 secondary: Unscoped shared blind scan rejected in BOTH guard & CLI (0 files!)
+    cfg_unscoped = P0GuardConfig(wechat_files_dir=shared_root, attachment_layout="shared")
+    g_res, g_err = guarded_find_local_attachments(
+        cfg_unscoped, chat_name="群A", filename_query="报价.pdf"
+    )
+    assert g_err is True
+    assert g_res["ok"] is False
+    assert g_res["error"] == "unverified_chat_attribution"
+    assert g_res["returned_count"] == 0
+    assert "chat_name" not in g_res
+
+    buf_unscoped = io.StringIO()
+    rc_unscoped = p0_cli_main(
+        ["--wechat-files-dir", str(shared_root), "--chat-name", "群A", "--find-attachments", "报价.pdf"],
+        stdout=buf_unscoped,
+    )
+    assert rc_unscoped == 1
+    out_unscoped = json.loads(buf_unscoped.getvalue())
+    assert out_unscoped["error"] == "unverified_chat_attribution"
+    assert out_unscoped["returned_count"] == 0
+
+    # 3. P2-A: CorruptStateError caught cleanly in guard & CLI without creating backups!
+    corrupt_state = tmp_path / "corrupt_state.json"
+    corrupt_state.write_bytes(b"\xff\xfe{not-utf8")
+    cfg_corrupt = P0GuardConfig(
+        read_only=True,
+        allowlist=ChatAllowlist([ChatRule("群A")], mode="allowlist"),
+        state_file=corrupt_state,
+        wechat_files_dir=shared_root,
+        attachment_layout="shared",
+    )
+    c_res, c_err = guarded_find_local_attachments(
+        cfg_corrupt, chat_name="群A", verified_card_id="card_1234"
+    )
+    assert c_err is True
+    assert c_res["ok"] is False
+    assert c_res["error"] == "corrupt_state"
+    assert not list(tmp_path.glob("corrupt_state.json.corrupt.*"))
+
+    buf_corrupt = io.StringIO()
+    rc_corrupt = p0_cli_main(
+        [
+            "--allow-chats",
+            "群A",
+            "--wechat-files-dir",
+            str(shared_root),
+            "--state-file",
+            str(corrupt_state),
+            "--chat-name",
+            "群A",
+            "--verified-card-id",
+            "card_1234",
+            "--find-attachments",
+            "报价.pdf",
+        ],
+        stdout=buf_corrupt,
+    )
+    assert rc_corrupt == 1
+    assert json.loads(buf_corrupt.getvalue())["error"] == "corrupt_state"
+    assert not list(tmp_path.glob("corrupt_state.json.corrupt.*"))
+
+    # 4. P2-B: Default POSIX lock path stays at /tmp/wechat-mcp-gui-<uid>.lock across TMPDIR changes
+    monkeypatch.delenv("WECHAT_MCP_GUI_LOCK_FILE", raising=False)
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "alt_tmp_a"))
+    p_a = default_gui_lock_path()
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "alt_tmp_b"))
+    p_b = default_gui_lock_path()
+    assert p_a == p_b == Path("/tmp") / f"wechat-mcp-gui-{os.getuid()}.lock"
+
+    # 5. P2-C: Negative / zero integer caps explicitly rejected
+    base_cfg = P0GuardConfig(max_scroll_pages=3, stop_after_clean_rows=4, max_chats_per_poll=10, max_messages_per_chat=50)
+    for bad_kw in (
+        {"max_scroll_pages": -1},
+        {"max_scroll_pages": 0},
+        {"stop_after_clean_rows": -2},
+        {"max_chats_per_poll": 0},
+        {"message_limit": -5},
+    ):
+        err = validate_client_tightening(base_cfg, **bad_kw)
+        assert err is not None
+        assert err["error"] == "privilege_escalation_denied"
